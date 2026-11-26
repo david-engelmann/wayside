@@ -126,22 +126,36 @@ fn flush_step(step_lines: &mut Vec<String>, commands: &mut Vec<String>) {
     step_lines.clear();
 }
 
-fn run_commands(ci_text: &str) -> Vec<String> {
+fn job_commands(ci_text: &str, job_name: &str) -> Vec<String> {
+    let header = format!("{job_name}:");
     let mut commands = Vec::new();
     let mut step_lines: Vec<String> = Vec::new();
     let mut in_steps = false;
-    let mut in_test_job = false;
+    let mut in_target_job = false;
     let mut job_disabled = false;
     for line in ci_text.lines() {
         let stripped = line.trim();
         if stripped.starts_with('#') {
             continue;
         }
-        if stripped == "test:" {
-            in_test_job = true;
+        let is_job_header = line.starts_with("  ")
+            && !line.starts_with("    ")
+            && stripped.ends_with(':')
+            && !stripped.contains(' ');
+        if is_job_header {
+            if stripped == header {
+                in_target_job = true;
+                in_steps = false;
+                continue;
+            }
+            if in_target_job {
+                break;
+            }
+        }
+        if !in_target_job {
             continue;
         }
-        if in_test_job && !in_steps && stripped.starts_with("if:") {
+        if !in_steps && stripped.starts_with("if:") {
             let value = stripped
                 .split_once(':')
                 .map(|(_, rest)| rest)
@@ -174,6 +188,10 @@ fn run_commands(ci_text: &str) -> Vec<String> {
     commands
 }
 
+fn run_commands(ci_text: &str) -> Vec<String> {
+    job_commands(ci_text, "test")
+}
+
 #[test]
 fn ci_runs_the_local_gate_commands() {
     let commands = run_commands(&read(".github/workflows/ci.yml"));
@@ -181,6 +199,49 @@ fn ci_runs_the_local_gate_commands() {
     assert!(commands.iter().any(|c| c == SCAN_COMMAND));
     assert!(commands.iter().any(|c| c == FMT_COMMAND));
     assert!(commands.iter().any(|c| c == CLIPPY_COMMAND));
+}
+
+#[test]
+fn ci_runs_the_cross_platform_gate_on_macos_and_windows() {
+    let text = read(".github/workflows/ci.yml");
+    let raw_block = text
+        .split("\n  cross-platform:\n")
+        .nth(1)
+        .expect("cross-platform job exists");
+    let mut job_lines = Vec::new();
+    for line in raw_block.lines() {
+        let stripped = line.trim();
+        if stripped.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("  ")
+            && !line.starts_with("    ")
+            && stripped.ends_with(':')
+            && !stripped.contains(' ')
+        {
+            break;
+        }
+        job_lines.push(stripped);
+    }
+    let active_block = job_lines.join("\n");
+    assert!(active_block.contains("fail-fast: false"));
+    assert!(active_block.contains("macos-latest"));
+    assert!(active_block.contains("windows-latest"));
+    let commands = job_commands(&text, "cross-platform");
+    assert!(commands.iter().any(|c| c == GATE_COMMAND));
+    assert!(commands.iter().any(|c| c == SCAN_COMMAND));
+    assert!(commands.iter().any(|c| c == FMT_COMMAND));
+    assert!(commands.iter().any(|c| c == CLIPPY_COMMAND));
+
+    let job_head = "  cross-platform:\n    strategy:";
+    assert!(text.contains(job_head));
+    for flag in ["false", "\"false\""] {
+        let disabled = text.replace(
+            job_head,
+            &format!("  cross-platform:\n    if: {flag}\n    strategy:"),
+        );
+        assert!(job_commands(&disabled, "cross-platform").is_empty());
+    }
 }
 
 #[test]
@@ -207,16 +268,17 @@ fn ci_carries_the_fleet_credential_hygiene() {
         );
     }
     // Every checkout step stands judged in its own block, not
-    // by one whole-text presence: the workflow carries two
-    // checkout steps, one per job, and dropping the setting
-    // from either, or flipping either to true while the other
-    // stands, fails this pin (WS-P73).
+    // by one whole-text presence: altered from 2 to 3 in WS-S1
+    // as the mechanical consequence of adding the cross-platform
+    // job beside test and binding, with one checkout step per
+    // job, and dropping the setting from any of the three or
+    // flipping any to true fails this pin (WS-P73, WS-25).
     assert!(!text.contains("persist-credentials: true"));
     let checkout_blocks: Vec<&str> = text.split("- uses: actions/checkout@").skip(1).collect();
     assert_eq!(
         checkout_blocks.len(),
-        2,
-        "the workflow carries two checkout steps"
+        3,
+        "the workflow carries three checkout steps, one per job"
     );
     for block in checkout_blocks {
         let block = block.split("\n      - ").next().unwrap();
@@ -226,17 +288,16 @@ fn ci_carries_the_fleet_credential_hygiene() {
         );
     }
     assert!(!text.contains("rust-toolchain@master"));
-    // Every toolchain step stands judged, not only the first
-    // one the file finds: the workflow carries two, one per
-    // job, and a shortened pin on either fails this pin
-    // (WS-A12).
+    // Every toolchain step stands judged across all three jobs
+    // (WS-A12, WS-25).
     let toolchain_lines: Vec<&str> = text
         .lines()
         .filter(|line| line.contains("dtolnay/rust-toolchain@"))
         .collect();
-    assert!(
-        !toolchain_lines.is_empty(),
-        "the workflow carries no toolchain step"
+    assert_eq!(
+        toolchain_lines.len(),
+        3,
+        "the workflow carries three pinned toolchain steps, one per job"
     );
     for toolchain_line in toolchain_lines {
         let pin = toolchain_line
@@ -303,6 +364,13 @@ fn binding_smoke_command_stands(ci_text: &str) -> bool {
         let stripped = line.trim();
         if stripped.starts_with('#') {
             continue;
+        }
+        if line.starts_with("  ")
+            && !line.starts_with("    ")
+            && stripped.ends_with(':')
+            && !stripped.contains(' ')
+        {
+            break;
         }
         if !in_steps && stripped.starts_with("if:") {
             let value = stripped
@@ -590,6 +658,8 @@ fn codepoint_scan_passes_over_a_pipe_instead_of_reading_it() {
 /// like any other. On the code this pin was written
 /// against, the root was taken through std::env::args and
 /// the scanner panicked on this root before scanning.
+/// Guarded in WS-S1 for macOS APFS, which rejects raw non
+/// UTF-8 filenames at creation with EILSEQ (WS-25).
 #[cfg(unix)]
 #[test]
 fn codepoint_scan_takes_a_root_whose_name_is_not_unicode() {
@@ -597,7 +667,12 @@ fn codepoint_scan_takes_a_root_whose_name_is_not_unicode() {
 
     let base = temp_dir("non-unicode-root");
     let root = base.join(std::ffi::OsStr::from_bytes(b"scan-\xff-root"));
-    std::fs::create_dir_all(&root).unwrap();
+    if let Err(err) = std::fs::create_dir_all(&root) {
+        if common::non_utf8_filename_unsupported(&err) {
+            return;
+        }
+        panic!("unexpected create_dir_all failure: {err}");
+    }
     std::fs::write(root.join("clean.md"), "clean").unwrap();
     let result = scan_tree(&root);
     assert_eq!(result.status, 0, "{}", result.stderr);
@@ -613,6 +688,8 @@ fn codepoint_scan_takes_a_root_whose_name_is_not_unicode() {
 // walk that rendered each file's name as text and passed
 // over the names that fail to render would skip, reporting
 // zero at exit 0 where this pin requires the dash counted.
+// Guarded in WS-S1 for macOS APFS, which rejects raw non
+// UTF-8 filenames at creation with EILSEQ (WS-25).
 
 #[cfg(unix)]
 #[test]
@@ -621,7 +698,12 @@ fn codepoint_scan_scans_a_file_whose_name_is_not_unicode() {
 
     let dir = temp_dir("non-unicode-file");
     let name = std::ffi::OsStr::from_bytes(b"bad-\xff-name.md");
-    std::fs::write(dir.join(name), "a\u{2014}b").unwrap();
+    if let Err(err) = std::fs::write(dir.join(name), "a\u{2014}b") {
+        if common::non_utf8_filename_unsupported(&err) {
+            return;
+        }
+        panic!("unexpected write failure: {err}");
+    }
     std::fs::write(dir.join("clean.md"), "clean").unwrap();
     let result = scan_tree(&dir);
     assert_eq!(result.status, 1);
@@ -660,8 +742,11 @@ fn codepoint_scan_refuses_an_argument_past_the_root() {
 /// error at exit 2, never a panic. The pin points the
 /// scanner's standard output at /dev/full, whose every write
 /// fails. On the code this pin was written against, the count
-/// prints panicked and the process died at exit 101.
-#[cfg(unix)]
+/// prints panicked and the process died at exit 101. Scoped
+/// to Linux in WS-S1 because /dev/full does not exist on
+/// macOS, where closed-pipe pins below cover the same
+/// unwritable-stream contract across Unix (WS-25).
+#[cfg(target_os = "linux")]
 #[test]
 fn codepoint_scan_with_an_unwritable_output_is_a_scan_error() {
     use std::io::Read;
@@ -696,8 +781,9 @@ fn codepoint_scan_with_an_unwritable_output_is_a_scan_error() {
 /// written, and the exit code still carries the failure.
 /// On the code this pin was written against, eprintln!
 /// panicked on the failed stderr write and the scanner
-/// exited 101.
-#[cfg(unix)]
+/// exited 101. Scoped to Linux in WS-S1 alongside the
+/// portable Unix closed-pipe pins below (WS-25).
+#[cfg(target_os = "linux")]
 #[test]
 fn codepoint_scan_with_both_streams_unwritable_keeps_exit_2() {
     use std::process::Stdio;
@@ -716,6 +802,50 @@ fn codepoint_scan_with_both_streams_unwritable_keeps_exit_2() {
         .arg(&root)
         .stdout(Stdio::from(out_full))
         .stderr(Stdio::from(err_full))
+        .status()
+        .unwrap();
+    assert_eq!(status.code().unwrap_or(-1), 2);
+}
+
+/// WS-25 portable Unix unwritable-stdout pin: writing to a
+/// pipe whose read end is already closed fails immediately
+/// with EPIPE on both Linux and macOS, and codepoint_scan
+/// reports a clean scan error at exit 2 without panicking.
+#[cfg(unix)]
+#[test]
+fn codepoint_scan_with_a_closed_pipe_stdout_is_a_scan_error() {
+    use std::io::Read;
+
+    let dir = temp_dir("epipe-output");
+    std::fs::write(dir.join("clean.md"), "clean").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
+        .arg(&dir)
+        .stdout(common::closed_pipe_stdio())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code().unwrap_or(-1), 2, "{stderr}");
+    assert!(stderr.contains("scan error"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn codepoint_scan_with_both_streams_closed_pipes_keeps_exit_2() {
+    let root = temp_dir("scan-both-epipe");
+    std::fs::write(root.join("a.txt"), "plain\n").unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_codepoint_scan"))
+        .arg(&root)
+        .stdout(common::closed_pipe_stdio())
+        .stderr(common::closed_pipe_stdio())
         .status()
         .unwrap();
     assert_eq!(status.code().unwrap_or(-1), 2);

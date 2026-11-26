@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use wayside::{
     checkpoint, checkpoint_with_databases, checkpoint_with_databases_and_reader,
     compare_checkpoints, fork, list_checkpoints, restore, rewind, show, verify_checkpoint,
-    DatabaseStanding, Error, StateTreeReader, BUNDLE_BOUND,
+    verify_checkpoint_strict, DatabaseStanding, Error, StateTreeReader, BUNDLE_BOUND,
 };
 mod common;
 
@@ -1674,6 +1674,166 @@ fn an_edited_bundle_digest_verifies_clean_and_compares_different() {
         comparison.databases[0].standing,
         DatabaseStanding::Different
     );
+}
+
+#[test]
+fn verify_strict_catches_an_edited_bundle_digest_while_bare_verify_accepts_it() {
+    // WS-25: verify_checkpoint_strict and CLI verify --strict
+    // recompute bundle_sha256 from verified member bytes in
+    // bundle order and fail with Error::Corrupt when edited,
+    // while bare verify_checkpoint and CLI verify preserve
+    // WS-23 compatibility.
+    let base = temp_dir("verify-strict-bundle");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[
+            ("notes.txt", b"plain notes"),
+            ("app.db", b"bundle main"),
+            ("app.db-wal", b"bundle wal"),
+        ],
+    );
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    db_checkpoint(&store, "alpha", &state, &["app.db"]).unwrap();
+
+    // Clean checkpoints of both /1 and /2 pass strict verification.
+    assert_eq!(
+        verify_checkpoint_strict(&store, "alpha", 1)
+            .unwrap()
+            .sequence,
+        1
+    );
+    assert_eq!(
+        verify_checkpoint_strict(&store, "alpha", 2)
+            .unwrap()
+            .sequence,
+        2
+    );
+    let cli_clean = run_cli(&store, &["verify", "--strict", "alpha", "2"]);
+    assert_eq!(cli_clean.status, 0, "{}", cli_clean.stderr);
+    assert_eq!(cli_clean.stdout, "verified session alpha checkpoint 2\n");
+    let cli_prefix = run_cli(&store, &["verify", "--s", "alpha", "2"]);
+    assert_eq!(cli_prefix.status, 0, "{}", cli_prefix.stderr);
+    assert_eq!(cli_prefix.stdout, "verified session alpha checkpoint 2\n");
+
+    // Edit bundle_sha256 without touching member bytes.
+    let edited = sha256_hex(b"tampered bundle digest");
+    damage_manifest_json(&store, "alpha", 2, &|value| {
+        value["databases"][0]["bundle_sha256"] = serde_json::json!(edited.clone());
+    });
+    let before_files = tree_bytes(&store);
+
+    // Bare verify still succeeds per WS-23.
+    assert_eq!(
+        verify_checkpoint(&store, "alpha", 2).unwrap().databases[0].bundle_sha256,
+        edited
+    );
+    let bare_cli = run_cli(&store, &["verify", "alpha", "2"]);
+    assert_eq!(bare_cli.status, 0, "{}", bare_cli.stderr);
+
+    // Strict verify refuses as Error::Corrupt naming app.db and writes nothing.
+    let err = expect_error(verify_checkpoint_strict(&store, "alpha", 2));
+    assert!(matches!(err, Error::Corrupt(_)), "{err:?}");
+    assert!(
+        err.message()
+            .contains("the bundle digest for app.db does not match its recorded members"),
+        "{}",
+        err.message()
+    );
+    let strict_cli = run_cli(&store, &["verify", "--strict", "alpha", "2"]);
+    assert_eq!(strict_cli.status, 2, "{}", strict_cli.stderr);
+    assert!(
+        strict_cli.stderr.contains("app.db"),
+        "{}",
+        strict_cli.stderr
+    );
+    assert_eq!(tree_bytes(&store), before_files);
+
+    // An explicit value on --strict is refused at exit 2 as a boolean flag.
+    let bad_flag = run_cli(&store, &["verify", "--strict=yes", "alpha", "2"]);
+    assert_eq!(bad_flag.status, 2, "{}", bad_flag.stderr);
+    assert!(
+        bad_flag
+            .stderr
+            .contains("argument --strict: ignored explicit argument 'yes'"),
+        "{}",
+        bad_flag.stderr
+    );
+}
+
+#[test]
+fn case_variant_shm_is_excluded_and_case_variant_wal_or_journal_is_refused() {
+    // WS-25: case-insensitive -shm companions (such as app.db-SHM)
+    // are excluded from files and bundles alike, while non-lowercase
+    // -WAL or -JOURNAL companions beside a declared database are
+    // refused cleanly before taking the lock so case-insensitive
+    // filesystems never record a live companion in both files and
+    // databases.
+    let base = temp_dir("ws25-db-case-companions");
+    let store = base.join("store");
+    let state_shm = make_state(
+        &base.join("state-shm"),
+        &[
+            ("notes.txt", b"notes"),
+            ("data/app.db", b"main db bytes"),
+            ("data/app.db-SHM", b"uppercase shm bytes"),
+        ],
+    );
+    let manifest = db_checkpoint(&store, "alpha", &state_shm, &["data/app.db"]).unwrap();
+    let file_paths: Vec<&str> = manifest
+        .files
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(file_paths, ["notes.txt"]);
+    let member_paths: Vec<&str> = manifest.databases[0]
+        .members
+        .iter()
+        .map(|member| member.path.as_str())
+        .collect();
+    assert_eq!(member_paths, ["data/app.db"]);
+    let restored = base.join("restored-shm");
+    restore(&store, "alpha", 1, &restored).unwrap();
+    assert!(!restored.join("data/app.db-SHM").exists());
+    assert!(!restored.join("data/app.db-shm").exists());
+
+    for bad_companion in ["data/app.db-WAL", "data/app.db-Journal"] {
+        let tag = bad_companion.replace('/', "_");
+        let state_bad = make_state(
+            &base.join(format!("state-{tag}")),
+            &[
+                ("data/app.db", b"main db bytes"),
+                (bad_companion, b"variant sidecar bytes"),
+            ],
+        );
+        let err = expect_error(db_checkpoint(&store, "alpha", &state_bad, &["data/app.db"]));
+        assert!(matches!(err, Error::Wayside(_)), "{bad_companion}: {err:?}");
+        assert!(
+            err.message()
+                .contains("sidecars must use lowercase -wal or -journal"),
+            "{bad_companion}: {}",
+            err.message()
+        );
+    }
+
+    // Declaring a case-variant sidecar alongside its main file is also refused.
+    let state_decl = make_state(
+        &base.join("state-decl"),
+        &[("data/app.db", b"main"), ("data/app.db-WAL", b"wal")],
+    );
+    let decl_err = expect_error(db_checkpoint(
+        &store,
+        "alpha",
+        &state_decl,
+        &["data/app.db", "data/app.db-WAL"],
+    ));
+    assert!(matches!(decl_err, Error::Wayside(_)), "{decl_err:?}");
+    assert!(
+        decl_err.message().contains("is the sidecar of"),
+        "{}",
+        decl_err.message()
+    );
+    assert_eq!(list_checkpoints(&store, "alpha").unwrap().len(), 1);
 }
 
 #[test]
