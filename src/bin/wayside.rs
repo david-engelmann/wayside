@@ -63,7 +63,7 @@ fn sub_usage(command: &str) -> &'static str {
         "rewind" => "usage: wayside rewind [-h] --target TARGET session sequence",
         "fork" => "usage: wayside fork [-h] session sequence new_session",
         "list" => "usage: wayside list [-h] session",
-        "verify" => "usage: wayside verify [-h] session sequence",
+        "verify" => "usage: wayside verify [-h] [--strict] session sequence",
         "compare" => "usage: wayside compare [-h] session first second",
         _ => "usage: wayside show [-h] session sequence",
     }
@@ -75,7 +75,7 @@ fn sub_help(command: &str) -> String {
             "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable"
         }
         "verify" => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --strict     recompute and check every database bundle digest"
         }
         "compare" => {
             "positional arguments:\n  session\n  first\n  second\n\noptions:\n  -h, --help   show this help message and exit"
@@ -171,24 +171,35 @@ fn resolve_long<'a>(name: &'a str, candidates: &[&'a str]) -> Result<Option<&'a 
 struct SubArgs {
     positionals: Vec<String>,
     options: Vec<(String, String)>,
+    flags: Vec<String>,
     extras: Vec<String>,
 }
 
+impl SubArgs {
+    fn has_flag(&self, name: &str) -> bool {
+        self.flags.iter().any(|seen| seen == name)
+    }
+}
+
 /// Parse one subcommand's arguments. Option values are drawn
-/// from the following token unless it is option like, and
-/// tokens the subcommand does not consume are collected as
-/// extras for the top level parser to report.
+/// from the following token unless it is option like, boolean
+/// flags take no argument, and tokens the subcommand does not
+/// consume are collected as extras for the top level parser to
+/// report.
 fn parse_sub(
     command: &str,
     tokens: &[String],
     value_options: &[&str],
+    flag_options: &[&str],
     positional_count: usize,
 ) -> Result<SubArgs, ParserError> {
     let mut candidates: Vec<&str> = value_options.to_vec();
+    candidates.extend_from_slice(flag_options);
     candidates.push("--help");
     let mut result = SubArgs {
         positionals: Vec::new(),
         options: Vec::new(),
+        flags: Vec::new(),
         extras: Vec::new(),
     };
     let mut index = 0;
@@ -224,6 +235,21 @@ fn parse_sub(
                         ));
                     }
                     exit_after_print(&format!("{}\n", sub_help(command)));
+                }
+                Ok(Some(flag)) if flag_options.contains(&flag) => {
+                    if let Some(value) = &inline_value {
+                        return Err(parser_error(
+                            sub_usage(command),
+                            &format!("wayside {command}"),
+                            format!(
+                                "argument {flag}: ignored explicit argument {}",
+                                wayside::py_repr(value)
+                            ),
+                        ));
+                    }
+                    result.flags.push(flag.to_string());
+                    index += 1;
+                    continue;
                 }
                 Ok(Some(option)) => {
                     if let Some(value) = inline_value {
@@ -386,7 +412,7 @@ fn read_memory(path: Option<&str>) -> Result<Vec<u8>, Error> {
         return Ok(Vec::new());
     };
     let memory_path = Path::new(path);
-    if memory_path.is_symlink() {
+    if wayside::path_is_link_or_reparse(memory_path) {
         return Err(Error::Wayside(format!(
             "the memory document at {path} is a symbolic link, \
              so it cannot be read as a memory document"
@@ -575,13 +601,15 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             &command,
             &rest,
             &["--state", "--memory", "--env", "--database"],
+            &[],
             1,
         ),
-        "restore" | "rewind" => parse_sub(&command, &rest, &["--target"], 2),
-        "fork" => parse_sub(&command, &rest, &[], 3),
-        "list" => parse_sub(&command, &rest, &[], 1),
-        "compare" => parse_sub(&command, &rest, &[], 3),
-        _ => parse_sub(&command, &rest, &[], 2),
+        "restore" | "rewind" => parse_sub(&command, &rest, &["--target"], &[], 2),
+        "fork" => parse_sub(&command, &rest, &[], &[], 3),
+        "list" => parse_sub(&command, &rest, &[], &[], 1),
+        "verify" => parse_sub(&command, &rest, &[], &["--strict"], 2),
+        "compare" => parse_sub(&command, &rest, &[], &[], 3),
+        _ => parse_sub(&command, &rest, &[], &[], 2),
     };
     let args = match parsed {
         Ok(args) => args,
@@ -684,7 +712,11 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         }
         "verify" => {
             let sequence = sequence_arg(&args.positionals[1])?;
-            wayside::verify_checkpoint(&store, &session, sequence)?;
+            if args.has_flag("--strict") {
+                wayside::verify_checkpoint_strict(&store, &session, sequence)?;
+            } else {
+                wayside::verify_checkpoint(&store, &session, sequence)?;
+            }
             print_output(&format!(
                 "verified session {session} checkpoint {sequence}\n"
             ))?;

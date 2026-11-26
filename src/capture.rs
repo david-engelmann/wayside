@@ -1,12 +1,15 @@
 //! The capture pipeline, a state tree read into a bundle under its rules.
 
 use crate::errors::{Error, Lister, Result, WalkedTree};
-use crate::helpers::{hex_lowercase, py_repr, sha256_hex};
+use crate::helpers::{hex_lowercase, path_is_link_or_reparse, py_repr, sha256_hex};
 use crate::manifest::path_is_unsafe;
 use crate::model::{DatabaseEntry, FileEntry, ForkRef, Manifest, MemoryEntry};
 use crate::render::{manifest_format, render_manifest};
-use crate::store::{checkpoints_dir, now_isoformat, sequence_name};
-use crate::{BUNDLE_BOUND, FILES_NAME, MANIFEST_NAME, MEMORY_NAME, RESERVED_TOP_LEVEL};
+use crate::store::{
+    checkpoints_dir, now_isoformat, sequence_name, session_dir, sessions_dir, sync_dir,
+    write_and_sync,
+};
+use crate::{is_reserved_top_level, BUNDLE_BOUND, FILES_NAME, MANIFEST_NAME, MEMORY_NAME};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -233,7 +236,36 @@ impl StateTreeReader {
             }
         }
         match fs::metadata(path) {
-            Ok(meta) if meta.is_file() => Ok(Some(meta.len())),
+            Ok(meta) if meta.is_file() => {
+                if let (Some(parent), Some(wanted)) = (path.parent(), path.file_name()) {
+                    let mut exact_seen = false;
+                    let mut variant_seen = false;
+                    for entry in fs::read_dir(parent)? {
+                        let name = entry?.file_name();
+                        if name == wanted {
+                            exact_seen = true;
+                            break;
+                        }
+                        if name
+                            .to_str()
+                            .zip(wanted.to_str())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                        {
+                            variant_seen = true;
+                        }
+                    }
+                    if !exact_seen {
+                        if variant_seen {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "bundle sidecar stands under a non-lowercase suffix",
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(meta.len()))
+            }
             Ok(_) => Ok(None),
             Err(exc) if exc.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(exc) => Err(exc),
@@ -269,7 +301,7 @@ pub(crate) fn read_state_tree(state: &Path, reader: &StateTreeReader) -> Result<
 }
 
 fn refuse_unrecordable_entry(path: &Path, rel: &str) -> Result<()> {
-    if path.is_symlink() {
+    if path_is_link_or_reparse(path) {
         return Err(Error::wayside(format!(
             "the state directory holds a symbolic link at {rel}, \
              which a checkpoint does not record"
@@ -286,6 +318,17 @@ fn refuse_unrecordable_entry(path: &Path, rel: &str) -> Result<()> {
         return Err(Error::wayside(format!(
             "the state directory holds an entry whose name carries \
              a backslash at {rel}, which a checkpoint does not record"
+        )));
+    }
+    // A name carrying a colon cannot be recorded under the
+    // cross-platform recorded path rules of WS-25.
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(':'))
+    {
+        return Err(Error::wayside(format!(
+            "the state directory holds an entry whose name carries \
+             a colon at {rel}, which a checkpoint does not record"
         )));
     }
     Ok(())
@@ -348,7 +391,7 @@ fn read_state_dir(
     for path in &dirs {
         let rel = rel_of(path);
         refuse_unrecordable_entry(path, &rel)?;
-        if !rel.contains('/') && RESERVED_TOP_LEVEL.contains(&rel.as_str()) {
+        if !rel.contains('/') && is_reserved_top_level(&rel) {
             return Err(Error::wayside(format!(
                 "the state directory holds a top level directory named {rel}, \
                  which is a name restore writes, so a checkpoint does \
@@ -367,7 +410,7 @@ fn read_state_dir(
                  which a checkpoint does not record"
             )));
         }
-        if !rel.contains('/') && RESERVED_TOP_LEVEL.contains(&rel.as_str()) {
+        if !rel.contains('/') && is_reserved_top_level(&rel) {
             return Err(Error::wayside(format!(
                 "the state directory holds a top level file named {rel}, \
                  which is a name restore writes, so a checkpoint does \
@@ -386,9 +429,8 @@ fn read_state_dir(
 }
 
 /// Write each entry under a root, creating the parent
-/// directories of each recorded path (WS-A21): the write
-/// loop publish and place share, splitting each path on its
-/// separators and pushing the parts onto the root.
+/// directories of each recorded path (WS-A21): the fast write
+/// loop place uses for target materialization.
 pub(crate) fn write_entries(root: &Path, entries: &[(String, Vec<u8>)]) -> io::Result<()> {
     let mut created: BTreeSet<PathBuf> = BTreeSet::new();
     for (rel, data) in entries {
@@ -403,6 +445,35 @@ pub(crate) fn write_entries(root: &Path, entries: &[(String, Vec<u8>)]) -> io::R
     Ok(())
 }
 
+/// Write and fsync every payload entry under root, recording
+/// and syncing every nested directory created along the way
+/// (WS-25).
+fn write_entries_synced(root: &Path, entries: &[(String, Vec<u8>)]) -> io::Result<()> {
+    let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (rel, data) in entries {
+        let mut dir = root.to_path_buf();
+        let parts: Vec<&str> = rel.split('/').collect();
+        for part in &parts[..parts.len().saturating_sub(1)] {
+            dir.push(part);
+            if created_dirs.insert(dir.clone()) {
+                fs::create_dir(&dir).or_else(|err| {
+                    if err.kind() == io::ErrorKind::AlreadyExists {
+                        Ok(())
+                    } else {
+                        Err(err)
+                    }
+                })?;
+            }
+        }
+        let dest = join_rel(root, rel);
+        write_and_sync(&dest, data)?;
+    }
+    for dir in created_dirs.iter().rev() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// Assemble a checkpoint under a temporary name and rename it
 /// into place.
 pub(crate) fn publish(
@@ -413,9 +484,20 @@ pub(crate) fn publish(
     entries: &[(String, Vec<u8>)],
     memory: &[u8],
 ) -> Result<()> {
+    #[cfg(windows)]
+    for (rel, _) in entries {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::wayside(format!(
+                "the checkpoint cannot be written in the store at {}, \
+                 the recorded path {} is not valid on Windows",
+                root.display(),
+                py_repr(rel)
+            )));
+        }
+    }
     let ck_dir = checkpoints_dir(root, session);
     let final_dir = ck_dir.join(sequence_name(sequence));
-    if final_dir.is_symlink() {
+    if path_is_link_or_reparse(&final_dir) {
         return Err(Error::Corrupt(format!(
             "checkpoint {sequence} of session {session} cannot be \
              published, a symbolic link stands at its name in the store"
@@ -428,14 +510,17 @@ pub(crate) fn publish(
         )));
     }
     let tmp = ck_dir.join(format!(".tmp-{}", temporary_hex()));
+    let files_dir = tmp.join(FILES_NAME);
     let assembled = (|| -> io::Result<()> {
-        fs::create_dir_all(tmp.join(FILES_NAME))?;
-        write_entries(&tmp.join(FILES_NAME), entries)?;
-        fs::write(tmp.join(MEMORY_NAME), memory)?;
-        fs::write(
-            tmp.join(MANIFEST_NAME),
-            format!("{}\n", render_manifest(manifest)),
+        fs::create_dir_all(&files_dir)?;
+        write_entries_synced(&files_dir, entries)?;
+        write_and_sync(&tmp.join(MEMORY_NAME), memory)?;
+        write_and_sync(
+            &tmp.join(MANIFEST_NAME),
+            format!("{}\n", render_manifest(manifest)).as_bytes(),
         )?;
+        sync_dir(&files_dir)?;
+        sync_dir(&tmp)?;
         fs::rename(&tmp, &final_dir)?;
         Ok(())
     })();
@@ -446,12 +531,22 @@ pub(crate) fn publish(
             root.display()
         )));
     }
+    if let Err(exc) = sync_dir(&ck_dir)
+        .and_then(|()| sync_dir(&session_dir(root, session)))
+        .and_then(|()| sync_dir(&sessions_dir(root)))
+        .and_then(|()| sync_dir(root))
+    {
+        return Err(Error::wayside(format!(
+            "the checkpoint cannot be synced in the store at {}, {exc}",
+            root.display()
+        )));
+    }
     Ok(())
 }
 
 /// Sixteen random bytes in the uuid4 shape, as lowercase hex:
 /// the temporary assembly names inside the store.
-fn temporary_hex() -> String {
+pub(crate) fn temporary_hex() -> String {
     let mut bytes = [0u8; 16];
     match getrandom::fill(&mut bytes) {
         Ok(()) => {}
@@ -524,7 +619,11 @@ fn validate_declared_path(rel: &str) -> Result<()> {
             py_repr(rel)
         )));
     }
-    if RESERVED_TOP_LEVEL.contains(&rel) {
+    if is_reserved_top_level(rel)
+        || rel
+            .split_once('/')
+            .is_some_and(|(first, _)| is_reserved_top_level(first))
+    {
         return Err(Error::wayside(format!(
             "the declared database path {rel} names a top level file \
              restore writes, so it cannot name a database"
@@ -550,14 +649,21 @@ pub(crate) fn validate_declarations(declared: &[String]) -> Result<Vec<String>> 
         }
     }
     for rel in declared {
-        let base = rel
-            .strip_suffix("-wal")
-            .or_else(|| rel.strip_suffix("-journal"));
-        if let Some(other) = base {
-            if seen.contains(other) {
+        let (rel_parent, rel_name) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+        for candidate in declared {
+            if candidate == rel {
+                continue;
+            }
+            let (cand_parent, cand_name) = candidate
+                .rsplit_once('/')
+                .unwrap_or(("", candidate.as_str()));
+            if rel_parent == cand_parent
+                && (rel_name.eq_ignore_ascii_case(&format!("{cand_name}-wal"))
+                    || rel_name.eq_ignore_ascii_case(&format!("{cand_name}-journal")))
+            {
                 return Err(Error::wayside(format!(
                     "the declared database path {rel} is the sidecar of \
-                     the declared database path {other}, and a sidecar \
+                     the declared database path {candidate}, and a sidecar \
                      rides in the bundle of its main file"
                 )));
             }

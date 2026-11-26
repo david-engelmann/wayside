@@ -19,15 +19,15 @@
 //! mechanisms the port amendment in CONTRACT.md names the
 //! difference.
 
-pub mod capture;
-pub mod errors;
-pub mod helpers;
-pub mod manifest;
-pub mod model;
-pub mod operations;
-pub mod reader;
-pub mod render;
-pub mod store;
+pub(crate) mod capture;
+pub(crate) mod errors;
+pub(crate) mod helpers;
+pub(crate) mod manifest;
+pub(crate) mod model;
+pub(crate) mod operations;
+pub(crate) mod reader;
+pub(crate) mod render;
+pub(crate) mod store;
 
 pub const FORMAT_NAME: &str = "wayside-checkpoint/1";
 pub const FORMAT_V2: &str = "wayside-checkpoint/2";
@@ -49,9 +49,19 @@ const ENV_HEADER: &str =
     "# Written by wayside. Env recorded by the checkpoint, restored as a file.";
 const SESSION_MAX: usize = 64;
 
+pub(crate) fn is_reserved_top_level(name: &str) -> bool {
+    RESERVED_TOP_LEVEL
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
 pub use capture::StateTreeReader;
 pub use errors::{Error, Result};
+#[doc(hidden)]
+pub use helpers::path_is_link_or_reparse;
 pub use helpers::{py_repr, validate_session_id};
+#[doc(hidden)]
+pub use manifest::{path_has_windows_hazard, path_is_unsafe};
 pub use model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
     DatabaseStanding, FileEntry, ForkRef, Manifest, MemoryEntry,
@@ -59,6 +69,6 @@ pub use model::{
 pub use operations::{
     checkpoint, checkpoint_with_databases, checkpoint_with_databases_and_reader,
     checkpoint_with_reader, compare_checkpoints, fork, list_checkpoints, restore, rewind, show,
-    verify_checkpoint,
+    verify_checkpoint, verify_checkpoint_strict,
 };
 pub use render::render_manifest;
