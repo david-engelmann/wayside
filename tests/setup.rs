@@ -47,6 +47,11 @@ fn license_starts_with_mit_heading() {
 }
 
 #[test]
+fn bindings_license_matches_root_license() {
+    assert_eq!(read("bindings/LICENSE"), read("LICENSE"));
+}
+
+#[test]
 fn agents_has_marker_and_wayside_annex_below_it() {
     let text = read("AGENTS.md");
     assert!(text.contains(MARKER));
