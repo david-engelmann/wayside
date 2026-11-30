@@ -1222,8 +1222,8 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
     let tag_gate = "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
     let publish_needs = "needs: [verify, binaries, wheels, sdist]";
 
-    let verify = release_job_block(text, "verify")
-        .ok_or_else(|| "missing verify job".to_string())?;
+    let verify =
+        release_job_block(text, "verify").ok_or_else(|| "missing verify job".to_string())?;
     for seat in [
         "Verify manifest version parity and tag match",
         "cargo test --locked",
@@ -1239,8 +1239,8 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
         }
     }
 
-    let binaries = release_job_block(text, "binaries")
-        .ok_or_else(|| "missing binaries job".to_string())?;
+    let binaries =
+        release_job_block(text, "binaries").ok_or_else(|| "missing binaries job".to_string())?;
     if !binaries.contains("needs: verify") {
         return Err("binaries job not gated on verify".to_string());
     }
@@ -1260,17 +1260,17 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
         return Err("binaries job missing its build or digest seat".to_string());
     }
 
-    let wheels = release_job_block(text, "wheels")
-        .ok_or_else(|| "missing wheels job".to_string())?;
+    let wheels =
+        release_job_block(text, "wheels").ok_or_else(|| "missing wheels job".to_string())?;
     if !wheels.contains("needs: verify")
-        || !wheels.contains("args: --release --locked --out dist --manifest-path bindings/Cargo.toml")
+        || !wheels
+            .contains("args: --release --locked --out dist --manifest-path bindings/Cargo.toml")
         || !wheels.contains("wayside/__init__.py")
     {
         return Err("wheels job missing its build or entry check seat".to_string());
     }
 
-    let sdist = release_job_block(text, "sdist")
-        .ok_or_else(|| "missing sdist job".to_string())?;
+    let sdist = release_job_block(text, "sdist").ok_or_else(|| "missing sdist job".to_string())?;
     if !sdist.contains("needs: verify") || !sdist.contains("command: sdist") {
         return Err("sdist job missing its build seat".to_string());
     }
@@ -1328,7 +1328,9 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
     for block in checkout_blocks {
         let block = block.split("\n      - ").next().unwrap();
         if !block.contains("persist-credentials: false") {
-            return Err("a checkout step does not stand with persist-credentials: false".to_string());
+            return Err(
+                "a checkout step does not stand with persist-credentials: false".to_string(),
+            );
         }
     }
     let toolchain_lines: Vec<&str> = text
@@ -1349,7 +1351,9 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return Err(format!("toolchain step not pinned to a full SHA: {toolchain_line}"));
+            return Err(format!(
+                "toolchain step not pinned to a full SHA: {toolchain_line}"
+            ));
         }
     }
     Ok(())
