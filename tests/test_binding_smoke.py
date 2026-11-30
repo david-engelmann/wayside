@@ -419,17 +419,15 @@ def test_the_v3_store_through_the_binding(tmp_path):
     memory_sha = place_blob(store, memory_bytes)
     manifest = {
         "created_at": "2026-11-30T00:00:00+00:00",
-        "databases": [],
-        "directories": [],
         "env": {},
         "files": [
+            {"path": "plain.txt", "sha256": plain_sha, "size": len(plain_bytes)},
             {
                 "executable": True,
                 "path": "run.sh",
                 "sha256": script_sha,
                 "size": len(script_bytes),
             },
-            {"path": "plain.txt", "sha256": plain_sha, "size": len(plain_bytes)},
         ],
         "format": "wayside-checkpoint/3",
         "lease_epoch": 7,
