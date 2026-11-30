@@ -61,6 +61,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// in manifest order, together with the memory document bytes.
 pub(crate) type VerifiedPayloads = (Vec<(String, Vec<u8>)>, Vec<u8>);
 
+/// The verified blob paths of one wayside-checkpoint/3
+/// checkpoint (WS-35): the recorded files and every database
+/// member as relative path, blob path, and executable flag
+/// triples in manifest order, together with the memory
+/// document's blob path.
+pub(crate) type VerifiedBlobPaths = (Vec<(String, PathBuf, bool)>, PathBuf);
+
 /// One captured database bundle: the declared path together
 /// with its member readings as relative path and bytes pairs
 /// in bundle order, and the first reading's member hashes,
@@ -71,8 +78,21 @@ pub(crate) type CapturedBundle = (String, Vec<(String, Vec<u8>)>, Vec<String>);
 /// The directory listing the state tree walk reads through.
 pub(crate) type Lister = dyn Fn(&Path) -> io::Result<Vec<PathBuf>> + Send + Sync;
 
-/// One walked state tree: the file readings as relative path
-/// and bytes pairs in sorted order, together with the
-/// directories standing in the tree as relative paths in
-/// sorted order.
-pub(crate) type WalkedTree = (Vec<(String, Vec<u8>)>, Vec<String>);
+/// One walked file of a state tree: its recorded path, the
+/// bytes the walk read where the capture retains them, the
+/// standing size the walk probed, and whether an execute
+/// permission bit stands on the file (WS-32). A v3 capture
+/// does not retain the bytes, streaming them into their
+/// blobs instead (WS-30), so the probed size stands beside
+/// the bytes for the bound judgements the walked list feeds.
+pub(crate) struct WalkedFile {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub size: u64,
+    pub executable: bool,
+}
+
+/// One walked state tree: the file readings in sorted order,
+/// together with the directories standing in the tree as
+/// relative paths in sorted order.
+pub(crate) type WalkedTree = (Vec<WalkedFile>, Vec<String>);

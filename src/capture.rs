@@ -1,6 +1,6 @@
 //! The capture pipeline, a state tree read into a bundle under its rules.
 
-use crate::errors::{Error, Lister, Result, WalkedTree};
+use crate::errors::{Error, Lister, Result, WalkedFile, WalkedTree};
 use crate::helpers::{hex_lowercase, path_is_link_or_reparse, py_repr, sha256_hex};
 use crate::manifest::path_is_unsafe;
 use crate::model::{DatabaseEntry, FileEntry, ForkRef, Manifest, MemoryEntry};
@@ -10,13 +10,14 @@ use crate::store::{
     write_and_sync,
 };
 use crate::{
-    is_reserved_top_level, BUNDLE_BOUND, ENV_FILE_NAME, FILES_NAME, MANIFEST_NAME,
-    MEMORY_FILE_NAME, MEMORY_NAME,
+    is_reserved_top_level, BUNDLE_BOUND, ENV_FILE_NAME, FILES_NAME, FORMAT_V3, IGNORE_FILE_NAME,
+    MANIFEST_NAME, MEMORY_FILE_NAME, MEMORY_NAME,
 };
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -165,6 +166,23 @@ impl StateTreeReader {
         reader
     }
 
+    /// A reader that serves the given bytes for the named path
+    /// from its fourth bundle read onward, staging a member
+    /// that changes only after the three readings of the /3
+    /// bracket have passed (WS-30), so a capture that reads
+    /// the member a fourth time, as a whole-buffer proof
+    /// running beside the bracket would, sees bytes the
+    /// bracket's own readings never see.
+    pub fn altering_bytes_on_fourth_read(path: &Path, bytes: Vec<u8>) -> StateTreeReader {
+        let mut reader = StateTreeReader::new();
+        reader.byte_rules.push(ByteRule {
+            path: path.to_path_buf(),
+            from_read: 4,
+            fate: ByteFate::Serve(bytes),
+        });
+        reader
+    }
+
     /// A reader that reports the named path standing with the
     /// given size from its second standing probe onward,
     /// staging a sidecar that appears between the two passes.
@@ -225,6 +243,49 @@ impl StateTreeReader {
             }
         }
         fs::read(path)
+    }
+
+    /// Stream the bytes of one bundle member through a sink
+    /// in chunks, counting the read in the read slot so the
+    /// staged byte rules fire on the same reads read_bytes
+    /// counts (WS-30): the copy pass of the /3 bundle bracket
+    /// reads through this seat, bracketed by two streaming
+    /// hash passes over the same member. Returns the number
+    /// of bytes streamed.
+    pub fn read_chunks(
+        &self,
+        path: &Path,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<u64> {
+        let read = self.bump(path, 0);
+        for rule in &self.byte_rules {
+            if rule.path == path && read >= rule.from_read {
+                match &rule.fate {
+                    ByteFate::Serve(bytes) => {
+                        sink(bytes)?;
+                        return Ok(bytes.len() as u64);
+                    }
+                    ByteFate::Missing => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "the file does not stand",
+                        ))
+                    }
+                }
+            }
+        }
+        let mut file = fs::File::open(path)?;
+        let mut total: u64 = 0;
+        let mut buffer = [0u8; crate::blobs::STREAM_CHUNK];
+        loop {
+            let read_now = file.read(&mut buffer)?;
+            if read_now == 0 {
+                break;
+            }
+            sink(&buffer[..read_now])?;
+            total += read_now as u64;
+        }
+        Ok(total)
     }
 
     /// Report the standing of one bundle member name: the size
@@ -297,15 +358,115 @@ impl Default for StateTreeReader {
 /// that cannot be listed fails the read, naming that
 /// directory, instead of publishing a partial tree as if it
 /// were complete.
+/// Whether an execute permission bit stands on a walked
+/// file (WS-32): any of the three execute bits on Unix, and
+/// never on Windows, where the bit has no meaning.
+#[cfg(unix)]
+fn file_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+/// Whether an execute permission bit stands on a walked
+/// file (WS-32): any of the three execute bits on Unix, and
+/// never on Windows, where the bit has no meaning.
+#[cfg(not(unix))]
+fn file_executable(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+/// Whether one walked path stands at or below an ignore
+/// rule (WS-33): a rule names the entry at its path and
+/// everything below it.
+fn path_is_ignored(rel: &str, rules: &[String]) -> bool {
+    rules.iter().any(|rule| {
+        rel == rule.as_str()
+            || rel
+                .strip_prefix(rule.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// Read the ignore rules of one capture (WS-33): the paths
+/// the caller named, each judged against the recorded path
+/// rules, and the lines of a .waysideignore standing as a
+/// regular file at the root of the state directory, blank
+/// lines and lines whose first non-whitespace character is
+/// a comment mark skipped and every other line trimmed and
+/// judged the same way, the two sources composing by union.
+/// An ignore file standing in any other shape, a directory
+/// or a link, is left to the standing rules of the walk for
+/// that shape.
+pub(crate) fn read_ignore_rules(state: &Path, named: &[String]) -> Result<Vec<String>> {
+    let mut rules: Vec<String> = Vec::new();
+    for value in named {
+        if path_is_unsafe(value) {
+            return Err(Error::wayside(format!(
+                "the ignore path {} is not a safe relative path \
+                 inside the state directory",
+                py_repr(value)
+            )));
+        }
+        rules.push(value.clone());
+    }
+    let ignore_path = state.join(IGNORE_FILE_NAME);
+    if let Ok(meta) = fs::symlink_metadata(&ignore_path) {
+        if meta.is_file() && !meta.file_type().is_symlink() {
+            let raw = fs::read(&ignore_path).map_err(|exc| {
+                Error::wayside(format!(
+                    "the ignore file at {} cannot be read, {exc}",
+                    ignore_path.display()
+                ))
+            })?;
+            let text = String::from_utf8(raw).map_err(|_| {
+                Error::wayside(format!(
+                    "the ignore file at {} is not valid UTF-8 text, \
+                     so it cannot be read as ignore rules",
+                    ignore_path.display()
+                ))
+            })?;
+            for (index, line) in text.lines().enumerate() {
+                let rule = line.trim();
+                if rule.is_empty() || rule.starts_with('#') {
+                    continue;
+                }
+                if path_is_unsafe(rule) {
+                    return Err(Error::wayside(format!(
+                        "the ignore path {} named on line {} of the \
+                         ignore file at {} is not a safe relative \
+                         path inside the state directory",
+                        py_repr(rule),
+                        index + 1,
+                        ignore_path.display()
+                    )));
+                }
+                rules.push(rule.to_string());
+            }
+        }
+    }
+    Ok(rules)
+}
+
 pub(crate) fn read_state_tree(
     state: &Path,
     reader: &StateTreeReader,
     resume: bool,
+    ignore: &[String],
+    retain_bytes: bool,
 ) -> Result<WalkedTree> {
     let mut entries = Vec::new();
     let mut dirs = Vec::new();
-    read_state_dir(state, state, reader, resume, &mut entries, &mut dirs)?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    read_state_dir(
+        state,
+        state,
+        reader,
+        resume,
+        ignore,
+        retain_bytes,
+        &mut entries,
+        &mut dirs,
+    )?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
     dirs.sort();
     Ok((entries, dirs))
 }
@@ -351,12 +512,15 @@ fn refuse_unrecordable_entry(path: &Path, rel: &str, is_link: bool, noun: &str) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_state_dir(
     state: &Path,
     dir: &Path,
     reader: &StateTreeReader,
     resume: bool,
-    entries: &mut Vec<(String, Vec<u8>)>,
+    ignore: &[String],
+    retain_bytes: bool,
+    entries: &mut Vec<WalkedFile>,
     dirs_out: &mut Vec<String>,
 ) -> Result<()> {
     let listed = reader.list(dir).map_err(|exc| {
@@ -374,7 +538,7 @@ fn read_state_dir(
     // the two loops below, whose checks read the carried kind
     // instead of statting the entry again.
     let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
-    let mut files: Vec<(PathBuf, bool, bool)> = Vec::new();
+    let mut files: Vec<(PathBuf, bool, bool, bool, u64)> = Vec::new();
     for path in listed {
         // A name that is not valid UTF-8 cannot be recorded:
         // rel_of renders it lossily, so it would stand in the
@@ -403,16 +567,18 @@ fn read_state_dir(
             {
                 dirs.push((path, true));
             } else {
-                files.push((path, true, false));
+                files.push((path, true, false, false, 0));
             }
         } else if let Some(meta) = link_meta {
             if meta.is_dir() {
                 dirs.push((path, false));
             } else {
-                files.push((path, false, meta.is_file()));
+                let executable = file_executable(&meta);
+                let size = meta.len();
+                files.push((path, false, meta.is_file(), executable, size));
             }
         } else {
-            files.push((path, false, false));
+            files.push((path, false, false, false, 0));
         }
     }
     let by_name = |a: &Path, b: &Path| {
@@ -430,12 +596,31 @@ fn read_state_dir(
     };
     for (path, is_link) in &dirs {
         let rel = rel_of(path);
+        // The ignore filter of WS-33 is consulted before any
+        // refusal runs on the entry or on anything below it,
+        // so a directory at or below an ignored path is not
+        // entered, not recorded, and not refused.
+        if path_is_ignored(&rel, ignore) {
+            continue;
+        }
         refuse_unrecordable_entry(path, &rel, *is_link, "directory")?;
         dirs_out.push(rel);
-        read_state_dir(state, path, reader, resume, entries, dirs_out)?;
+        read_state_dir(
+            state,
+            path,
+            reader,
+            resume,
+            ignore,
+            retain_bytes,
+            entries,
+            dirs_out,
+        )?;
     }
-    for (path, is_link, is_regular) in &files {
+    for (path, is_link, is_regular, executable, size) in &files {
         let rel = rel_of(path);
+        if path_is_ignored(&rel, ignore) {
+            continue;
+        }
         // The resume exception of WS-26: a top level regular
         // file standing at exactly one of the two generated
         // names, in its standing case and not a link, is
@@ -459,13 +644,26 @@ fn read_state_dir(
                  which a checkpoint does not record"
             )));
         }
-        let data = fs::read(path).map_err(|exc| {
-            Error::wayside(format!(
-                "the state file at {} cannot be read, {exc}",
-                path.display()
-            ))
-        })?;
-        entries.push((rel, data));
+        // A v3 capture streams the file into its blob at
+        // publish time and retains no bytes (WS-30); the
+        // standing capture reads the file whole here, as it
+        // always has.
+        let data = if retain_bytes {
+            fs::read(path).map_err(|exc| {
+                Error::wayside(format!(
+                    "the state file at {} cannot be read, {exc}",
+                    path.display()
+                ))
+            })?
+        } else {
+            Vec::new()
+        };
+        entries.push(WalkedFile {
+            path: rel,
+            data,
+            size: *size,
+            executable: *executable,
+        });
     }
     Ok(())
 }
@@ -586,6 +784,77 @@ pub(crate) fn publish(
     Ok(())
 }
 
+/// Publish a wayside-checkpoint/3 checkpoint (WS-29): its
+/// payloads already stand in the blob store, so the
+/// assembled directory carries the manifest alone, renamed
+/// into place in the publish discipline of publish.
+pub(crate) fn publish_v3(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    manifest: &Manifest,
+) -> Result<()> {
+    #[cfg(windows)]
+    for rel in manifest.files.iter().map(|entry| &entry.path).chain(
+        manifest
+            .databases
+            .iter()
+            .flat_map(|database| database.members.iter().map(|member| &member.path)),
+    ) {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::wayside(format!(
+                "the checkpoint cannot be written in the store at {}, \
+                 the recorded path {} is not valid on Windows",
+                root.display(),
+                py_repr(rel)
+            )));
+        }
+    }
+    let ck_dir = checkpoints_dir(root, session);
+    let final_dir = ck_dir.join(sequence_name(sequence));
+    if path_is_link_or_reparse(&final_dir) {
+        return Err(Error::Corrupt(format!(
+            "checkpoint {sequence} of session {session} cannot be \
+             published, a symbolic link stands at its name in the store"
+        )));
+    }
+    if final_dir.exists() {
+        return Err(Error::wayside(format!(
+            "checkpoint {sequence} of session {session} already stands \
+             in the store, which the lock should have prevented"
+        )));
+    }
+    let tmp = ck_dir.join(format!(".tmp-{}", temporary_hex()));
+    let assembled = (|| -> io::Result<()> {
+        fs::create_dir_all(&tmp)?;
+        write_and_sync(
+            &tmp.join(MANIFEST_NAME),
+            format!("{}\n", render_manifest(manifest)).as_bytes(),
+        )?;
+        sync_dir(&tmp)?;
+        fs::rename(&tmp, &final_dir)?;
+        Ok(())
+    })();
+    if let Err(exc) = assembled {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(Error::wayside(format!(
+            "the checkpoint cannot be written in the store at {}, {exc}",
+            root.display()
+        )));
+    }
+    if let Err(exc) = sync_dir(&ck_dir)
+        .and_then(|()| sync_dir(&session_dir(root, session)))
+        .and_then(|()| sync_dir(&sessions_dir(root)))
+        .and_then(|()| sync_dir(root))
+    {
+        return Err(Error::wayside(format!(
+            "the checkpoint cannot be synced in the store at {}, {exc}",
+            root.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Sixteen random bytes in the uuid4 shape, as lowercase hex:
 /// the temporary assembly names inside the store.
 pub(crate) fn temporary_hex() -> String {
@@ -642,10 +911,46 @@ pub(crate) fn new_manifest(
                 path: rel.clone(),
                 sha256: sha256_hex(data),
                 size: data.len() as i128,
+                executable: false,
             })
             .collect(),
         databases,
         directories,
+        lease_epoch: None,
+        note: None,
+        forked_from,
+    }
+}
+
+/// Build a wayside-checkpoint/3 manifest from its recorded
+/// parts (WS-29): the format value stands as /3 in its own
+/// right, not derived from the conditional lists, and the
+/// note and lease epoch of WS-34 ride as named.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn new_manifest_v3(
+    session: &str,
+    sequence: i64,
+    env: &BTreeMap<String, String>,
+    files: Vec<FileEntry>,
+    databases: Vec<DatabaseEntry>,
+    directories: Vec<String>,
+    memory: MemoryEntry,
+    lease_epoch: Option<i128>,
+    note: Option<String>,
+    forked_from: Option<ForkRef>,
+) -> Manifest {
+    Manifest {
+        format: FORMAT_V3.to_string(),
+        session: session.to_string(),
+        sequence,
+        created_at: now_isoformat(),
+        env: env.clone(),
+        memory,
+        files,
+        databases,
+        directories,
+        lease_epoch,
+        note,
         forked_from,
     }
 }

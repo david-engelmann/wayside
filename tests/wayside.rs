@@ -2859,6 +2859,13 @@ fn cli_help_prints_the_usage_and_exits_zero() {
     // surface standing in the usage and help text.
     assert!(stdout.contains("--from-env-file PATH"), "{stdout}");
     assert!(stdout.contains("--resume"), "{stdout}");
+    // WS-S3: the checkpoint help carries the v3 options the
+    // slice adds, as the mechanical consequence of the new
+    // surface standing in the usage and help text.
+    assert!(stdout.contains("--v3"), "{stdout}");
+    assert!(stdout.contains("--ignore PATH"), "{stdout}");
+    assert!(stdout.contains("--note TEXT"), "{stdout}");
+    assert!(stdout.contains("--lease-epoch EPOCH"), "{stdout}");
     let output = Command::new(env!("CARGO_BIN_EXE_wayside"))
         .args(["restore", "--help"])
         .output()

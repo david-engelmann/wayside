@@ -57,7 +57,7 @@ options:
 fn sub_usage(command: &str) -> &'static str {
     match command {
         "checkpoint" => {
-            "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          [--from-env-file PATH] [--resume] session"
+            "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          [--from-env-file PATH] [--resume] [--v3]\n                          [--ignore PATH] [--note TEXT]\n                          [--lease-epoch EPOCH] session"
         }
         "restore" => {
             "usage: wayside restore [-h] --target TARGET [--overwrite]\n                       [--preserve PATH] [--env-out PATH]\n                       [--memory-out PATH] session sequence"
@@ -76,7 +76,7 @@ fn sub_usage(command: &str) -> &'static str {
 fn sub_help(command: &str) -> String {
     let body = match command {
         "checkpoint" => {
-            "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable\n  --from-env-file PATH\n                   read env pairs from a file holding one pair per line,\n                   with comment lines and blank lines aside\n  --resume         ingest a standing wayside.env and wayside.memory in\n                   the state directory as the env pairs and the memory\n                   document"
+            "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable\n  --from-env-file PATH\n                   read env pairs from a file holding one pair per line,\n                   with comment lines and blank lines aside\n  --resume         ingest a standing wayside.env and wayside.memory in\n                   the state directory as the env pairs and the memory\n                   document\n  --v3             record the checkpoint as wayside-checkpoint/3 in the\n                   content-addressed blob store, as a store initialized\n                   for /3 already records every checkpoint\n  --ignore PATH    leave the entry at PATH and everything below it out\n                   of the checkpoint, composing with the state\n                   directory's .waysideignore, repeatable\n  --note TEXT      record a note of at most 512 characters in the\n                   checkpoint, recording it as /3\n  --lease-epoch EPOCH\n                   record a dibs lease epoch in the checkpoint,\n                   recording it as /3"
         }
         "verify" => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --strict     recompute and check every database bundle digest"
@@ -345,6 +345,13 @@ fn require(
 /// surrounding whitespace, an optional sign, digits with
 /// single underscores between them.
 fn python_int(text: &str) -> Option<i64> {
+    python_int_wide(text).and_then(|value| i64::try_from(value).ok())
+}
+
+/// Python's int conversion at full width, for the lease epoch
+/// argument: the grammar of python_int without the narrowing,
+/// the epoch being recorded at i128 width (WS-34).
+fn python_int_wide(text: &str) -> Option<i128> {
     let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'));
     let (sign, body) = if let Some(rest) = trimmed.strip_prefix('-') {
         (-1i128, rest)
@@ -381,13 +388,22 @@ fn python_int(text: &str) -> Option<i64> {
     if previous_underscore || !seen_digit {
         return None;
     }
-    i64::try_from(sign * value).ok()
+    Some(sign * value)
 }
 
 fn sequence_arg(text: &str) -> Result<i64, Error> {
     python_int(text).ok_or_else(|| {
         Error::InvalidName(format!(
             "invalid sequence {}, use a positive integer",
+            wayside::py_repr(text)
+        ))
+    })
+}
+
+fn lease_epoch_arg(text: &str) -> Result<i128, Error> {
+    python_int_wide(text).ok_or_else(|| {
+        Error::InvalidName(format!(
+            "invalid lease epoch {}, use an integer",
             wayside::py_repr(text)
         ))
     })
@@ -629,8 +645,11 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 "--env",
                 "--database",
                 "--from-env-file",
+                "--ignore",
+                "--note",
+                "--lease-epoch",
             ],
-            &["--resume"],
+            &["--resume", "--v3"],
             1,
         ),
         "restore" | "rewind" => parse_sub(
@@ -705,7 +724,21 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 env_file: option_value(&args, "--from-env-file").map(Path::new),
                 resume: args.has_flag("--resume"),
             };
-            let manifest = wayside::checkpoint_with_ingestion(
+            let options = wayside::CheckpointOptions {
+                v3: args.has_flag("--v3"),
+                ignore: args
+                    .options
+                    .iter()
+                    .filter(|(name, _)| name == "--ignore")
+                    .map(|(_, value)| value.clone())
+                    .collect(),
+                note: option_value(&args, "--note").map(str::to_string),
+                lease_epoch: match option_value(&args, "--lease-epoch") {
+                    Some(text) => Some(lease_epoch_arg(text)?),
+                    None => None,
+                },
+            };
+            let manifest = wayside::checkpoint_with_options(
                 &store,
                 &session,
                 Path::new(state),
@@ -713,6 +746,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 memory_arg.map(|_| memory.as_slice()),
                 &databases,
                 sources,
+                options,
             )?;
             print_output(&format!(
                 "session {} checkpoint {}\n",

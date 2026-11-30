@@ -103,6 +103,9 @@ fn manifest_dict(py: Python<'_>, manifest: &Manifest) -> PyResult<Py<PyDict>> {
     let mut files = Vec::new();
     for entry in &manifest.files {
         let file = PyDict::new(py);
+        if entry.executable {
+            file.set_item("executable", true)?;
+        }
         file.set_item("path", &entry.path)?;
         file.set_item("sha256", &entry.sha256)?;
         file.set_item("size", entry.size)?;
@@ -113,6 +116,9 @@ fn manifest_dict(py: Python<'_>, manifest: &Manifest) -> PyResult<Py<PyDict>> {
         let mut members = Vec::new();
         for member in &entry.members {
             let member_dict = PyDict::new(py);
+            if member.executable {
+                member_dict.set_item("executable", true)?;
+            }
             member_dict.set_item("path", &member.path)?;
             member_dict.set_item("sha256", &member.sha256)?;
             member_dict.set_item("size", member.size)?;
@@ -141,7 +147,13 @@ fn manifest_dict(py: Python<'_>, manifest: &Manifest) -> PyResult<Py<PyDict>> {
     dict.set_item("files", files)?;
     dict.set_item("forked_from", forked_from)?;
     dict.set_item("format", &manifest.format)?;
+    if let Some(epoch) = manifest.lease_epoch {
+        dict.set_item("lease_epoch", epoch)?;
+    }
     dict.set_item("memory", memory)?;
+    if let Some(note) = &manifest.note {
+        dict.set_item("note", note)?;
+    }
     dict.set_item("sequence", manifest.sequence)?;
     dict.set_item("session", &manifest.session)?;
     Ok(dict.unbind())
