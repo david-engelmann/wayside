@@ -59,8 +59,12 @@ fn sub_usage(command: &str) -> &'static str {
         "checkpoint" => {
             "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          [--from-env-file PATH] [--resume] session"
         }
-        "restore" => "usage: wayside restore [-h] --target TARGET session sequence",
-        "rewind" => "usage: wayside rewind [-h] --target TARGET session sequence",
+        "restore" => {
+            "usage: wayside restore [-h] --target TARGET [--overwrite]\n                       [--preserve PATH] [--env-out PATH]\n                       [--memory-out PATH] session sequence"
+        }
+        "rewind" => {
+            "usage: wayside rewind [-h] --target TARGET [--overwrite]\n                      [--preserve PATH] [--env-out PATH]\n                      [--memory-out PATH] session sequence"
+        }
         "fork" => "usage: wayside fork [-h] session sequence new_session",
         "list" => "usage: wayside list [-h] session",
         "verify" => "usage: wayside verify [-h] [--strict] session sequence",
@@ -81,10 +85,10 @@ fn sub_help(command: &str) -> String {
             "positional arguments:\n  session\n  first\n  second\n\noptions:\n  -h, --help   show this help message and exit"
         }
         "restore" => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree"
         }
         "rewind" => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree"
         }
         "fork" => {
             "positional arguments:\n  session\n  sequence\n  new_session\n\noptions:\n  -h, --help   show this help message and exit"
@@ -407,6 +411,25 @@ fn parse_env(pairs: &[String]) -> Result<BTreeMap<String, String>, Error> {
     Ok(env)
 }
 
+/// Collect the restore options of WS-26 and WS-27 from one
+/// subcommand's parsed arguments, in the parser's standing
+/// forms: the flag read as a flag, the repeatable option
+/// collected in order, and each single value option taking
+/// its last occurrence.
+fn restore_options(args: &SubArgs) -> wayside::RestoreOptions {
+    wayside::RestoreOptions {
+        overwrite: args.has_flag("--overwrite"),
+        preserve: args
+            .options
+            .iter()
+            .filter(|(name, _)| name == "--preserve")
+            .map(|(_, value)| value.clone())
+            .collect(),
+        env_out: option_value(args, "--env-out").map(PathBuf::from),
+        memory_out: option_value(args, "--memory-out").map(PathBuf::from),
+    }
+}
+
 fn read_memory(path: Option<&str>) -> Result<Vec<u8>, Error> {
     let Some(path) = path else {
         return Ok(Vec::new());
@@ -610,7 +633,13 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             &["--resume"],
             1,
         ),
-        "restore" | "rewind" => parse_sub(&command, &rest, &["--target"], &[], 2),
+        "restore" | "rewind" => parse_sub(
+            &command,
+            &rest,
+            &["--target", "--preserve", "--env-out", "--memory-out"],
+            &["--overwrite"],
+            2,
+        ),
         "fork" => parse_sub(&command, &rest, &[], &[], 3),
         "list" => parse_sub(&command, &rest, &[], &[], 1),
         "verify" => parse_sub(&command, &rest, &[], &["--strict"], 2),
@@ -693,7 +722,8 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "restore" => {
             let sequence = sequence_arg(&args.positionals[1])?;
             let target = option_value(&args, "--target").unwrap();
-            wayside::restore(&store, &session, sequence, Path::new(target))?;
+            let options = restore_options(&args);
+            wayside::restore_with_options(&store, &session, sequence, Path::new(target), &options)?;
             print_output(&format!(
                 "restored session {session} checkpoint {sequence} to {target}\n"
             ))?;
@@ -701,7 +731,8 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "rewind" => {
             let sequence = sequence_arg(&args.positionals[1])?;
             let target = option_value(&args, "--target").unwrap();
-            wayside::rewind(&store, &session, sequence, Path::new(target))?;
+            let options = restore_options(&args);
+            wayside::rewind_with_options(&store, &session, sequence, Path::new(target), &options)?;
             print_output(&format!(
                 "rewound session {session} to checkpoint {sequence} at {target}\n"
             ))?;

@@ -7,10 +7,12 @@ use crate::capture::{
 };
 use crate::envfile::read_env_file;
 use crate::errors::{CapturedBundle, Error, Result};
+use crate::exchange::exchange_entries;
 use crate::helpers::{
     hex_lowercase, path_is_link_or_reparse, py_repr, sha256_hex, validate_env, validate_sequence,
     validate_session_id,
 };
+use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
     DatabaseStanding, ForkRef, Manifest,
@@ -533,7 +535,18 @@ fn place(
     manifest: &Manifest,
     entries: &[(String, Vec<u8>)],
     memory: &[u8],
+    options: &RestoreOptions,
 ) -> Result<()> {
+    // A linked target root refuses on both paths from WS-S2
+    // forward (WS-28): a restore through the link would write
+    // into a tree the caller did not name.
+    if path_is_link_or_reparse(target) {
+        return Err(Error::Target(format!(
+            "the restore target at {} is a symbolic link, \
+             and restore never writes through a link at the target root",
+            target.display()
+        )));
+    }
     if target.exists() && !target.is_dir() {
         return Err(Error::Target(format!(
             "the restore target at {} exists and is not a directory",
@@ -591,8 +604,12 @@ fn place(
     let placed = (|| -> io::Result<()> {
         fs::create_dir_all(target)?;
         write_entries(target, entries)?;
-        fs::write(target.join(MEMORY_FILE_NAME), memory)?;
-        fs::write(target.join(ENV_FILE_NAME), env_text(&manifest.env))?;
+        if options.memory_out.is_none() {
+            fs::write(target.join(MEMORY_FILE_NAME), memory)?;
+        }
+        if options.env_out.is_none() {
+            fs::write(target.join(ENV_FILE_NAME), env_text(&manifest.env))?;
+        }
         for directory in &manifest.directories {
             fs::create_dir_all(join_rel(target, directory))?;
         }
@@ -603,7 +620,726 @@ fn place(
             "the restore target at {} cannot be written, {exc}",
             target.display()
         ))
+    })?;
+    // The out files of WS-26 are written only after the tree
+    // stands placed, so a failed restore leaves no out file
+    // behind claiming a state the target does not hold.
+    write_out_files(options, manifest, memory)
+}
+
+/// Write the env text and the memory bytes to the out paths
+/// the caller named, each in place of the generated file the
+/// restored tree would otherwise carry (WS-26).
+fn write_out_files(options: &RestoreOptions, manifest: &Manifest, memory: &[u8]) -> Result<()> {
+    if let Some(out) = &options.env_out {
+        fs::write(out, env_text(&manifest.env)).map_err(|exc| {
+            Error::wayside(format!(
+                "the env output file at {} cannot be written, {exc}",
+                out.display()
+            ))
+        })?;
+    }
+    if let Some(out) = &options.memory_out {
+        fs::write(out, memory).map_err(|exc| {
+            Error::wayside(format!(
+                "the memory output file at {} cannot be written, {exc}",
+                out.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// The restore options of WS-26 and WS-27: the overwrite
+/// flag and its preserved paths, and the two out paths that
+/// take the generated files out of the restored tree. The
+/// default carries no flag and no out path, which is the
+/// standing restore exactly.
+#[derive(Clone, Default)]
+pub struct RestoreOptions {
+    /// Whether a populated target directory may be written
+    /// under the two phase protocol of WS-27.
+    pub overwrite: bool,
+    /// The paths an overwrite never touches, each a relative
+    /// path under the recorded path rules of WS-5 covering
+    /// the entry at the path and everything below it.
+    pub preserve: Vec<String>,
+    /// Where the recorded env pairs are written instead of
+    /// into the restored tree, when named.
+    pub env_out: Option<PathBuf>,
+    /// Where the memory document is written instead of into
+    /// the restored tree, when named.
+    pub memory_out: Option<PathBuf>,
+}
+
+/// Check one preserved path against the recorded path rules
+/// of WS-5, at argument validation before any staging
+/// (WS-27): a path outside those rules could name something
+/// outside the target, and the exchange never puts its hands
+/// outside the tree it was given.
+fn validate_preserve_path(rel: &str) -> Result<()> {
+    if path_is_unsafe(rel) {
+        return Err(Error::wayside(format!(
+            "the preserved path {} is not a safe relative path inside the target",
+            py_repr(rel)
+        )));
+    }
+    Ok(())
+}
+
+/// The absolute form of a path with its dot and dot dot
+/// components folded lexically, the form the out path checks
+/// compare after the standing prefix is canonicalized.
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut folded = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                folded.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => folded.push(other.as_os_str()),
+        }
+    }
+    folded
+}
+
+/// Resolve a path for containment checks: canonicalize the
+/// longest standing prefix, so links standing in the parents
+/// are followed, and fold the rest lexically onto it. A
+/// target that does not stand yet resolves through its
+/// standing ancestors, and a spelling test never decides.
+fn resolved(path: &Path) -> PathBuf {
+    let folded = lexical_absolute(path);
+    let mut prefix = folded.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !prefix.as_os_str().is_empty() {
+        if let Ok(mut canon) = fs::canonicalize(&prefix) {
+            for part in tail.iter().rev() {
+                canon.push(part);
+            }
+            return canon;
+        }
+        match prefix.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                prefix = prefix
+                    .parent()
+                    .map(|parent| parent.to_path_buf())
+                    .unwrap_or_default();
+            }
+            None => break,
+        }
+    }
+    folded
+}
+
+/// Whether the resolved path stands strictly inside the
+/// resolved root.
+fn stands_inside(path: &Path, root: &Path) -> bool {
+    path != root && path.starts_with(root)
+}
+
+/// Check the out paths of a restore against the target and
+/// the store before anything is staged or placed (WS-26):
+/// each out path is refused when it is a directory, when it
+/// is a symbolic link, when its parent does not stand, when
+/// it resolves inside the target or is the target itself,
+/// when it stands inside the store, and when the two out
+/// paths name one file.
+fn validate_out_paths(store: &Path, target: &Path, options: &RestoreOptions) -> Result<()> {
+    let target_resolved = resolved(target);
+    let store_resolved = resolved(store);
+    if let (Some(env_out), Some(memory_out)) = (&options.env_out, &options.memory_out) {
+        if resolved(env_out) == resolved(memory_out) {
+            return Err(Error::Target(format!(
+                "the output paths at {} name one file for both the env pairs \
+                 and the memory document, so restore cannot write both there",
+                env_out.display()
+            )));
+        }
+    }
+    for out in [&options.env_out, &options.memory_out]
+        .into_iter()
+        .flatten()
+    {
+        if path_is_link_or_reparse(out) {
+            return Err(Error::Target(format!(
+                "the output path at {} is a symbolic link, \
+                 so restore cannot write through it",
+                out.display()
+            )));
+        }
+        if out.is_dir() {
+            return Err(Error::Target(format!(
+                "the output path at {} is a directory, \
+                 so restore cannot write a file there",
+                out.display()
+            )));
+        }
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                return Err(Error::Target(format!(
+                    "the output path at {} has no standing parent directory, \
+                     so restore cannot write there",
+                    out.display()
+                )));
+            }
+        }
+        let out_resolved = resolved(out);
+        if out_resolved == target_resolved {
+            return Err(Error::Target(format!(
+                "the output path at {} is the restore target itself, \
+                 so restore cannot write a file there",
+                out.display()
+            )));
+        }
+        if stands_inside(&out_resolved, &target_resolved) {
+            return Err(Error::Target(format!(
+                "the output path at {} stands inside the restore target at {}, \
+                 so restore cannot write it there",
+                out.display(),
+                target.display()
+            )));
+        }
+        if out_resolved == store_resolved || stands_inside(&out_resolved, &store_resolved) {
+            return Err(Error::Target(format!(
+                "the output path at {} stands inside the store at {}, \
+                 so restore cannot write it there",
+                out.display(),
+                store.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The names of the entries standing directly in a directory.
+fn top_level_names(dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let read = fs::read_dir(dir).map_err(|exc| {
+        Error::wayside(format!(
+            "the directory at {} cannot be listed, {exc}",
+            dir.display()
+        ))
+    })?;
+    for entry in read {
+        let entry = entry.map_err(|exc| {
+            Error::wayside(format!(
+                "the directory at {} cannot be listed, {exc}",
+                dir.display()
+            ))
+        })?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Remove one entry, a directory with everything below it or
+/// any other entry as a single name.
+fn remove_entry(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|exc| {
+        Error::wayside(format!(
+            "the entry at {} cannot be inspected, {exc}",
+            path.display()
+        ))
+    })?;
+    let removed = if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    removed.map_err(|exc| {
+        Error::wayside(format!(
+            "the entry at {} cannot be removed, {exc}",
+            path.display()
+        ))
     })
+}
+
+/// Exchange one standing target entry with its staged
+/// replacement: the kernel-atomic swap where the platform
+/// offers it, and the backup rollback where it does not
+/// (WS-27).
+fn exchange_one(staged_entry: &Path, target_entry: &Path) -> Result<()> {
+    match exchange_entries(staged_entry, target_entry) {
+        Ok(true) => Ok(()),
+        Ok(false) => rollback_exchange(staged_entry, target_entry),
+        Err(exc) => Err(Error::wayside(format!(
+            "the entry at {} cannot be exchanged with its staged replacement, {exc}",
+            target_entry.display()
+        ))),
+    }
+}
+
+/// The backup rollback of one entry: rename the target entry
+/// to a backup sibling beside it, rename the staged entry
+/// into the target, and remove the backup only when the
+/// staged entry stands in place. When the second rename
+/// fails the backup is renamed back before the failure is
+/// reported, so the target holds the whole old entry or the
+/// whole new entry and never neither, and a backup that
+/// cannot be restored is named in the failure message.
+fn rollback_exchange(staged_entry: &Path, target_entry: &Path) -> Result<()> {
+    let parent = target_entry.parent().unwrap_or_else(|| Path::new("."));
+    let mut backup: Option<PathBuf> = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".wayside-backup-{}", temporary_hex()));
+        if fs::symlink_metadata(&candidate).is_err() {
+            backup = Some(candidate);
+            break;
+        }
+    }
+    let Some(backup) = backup else {
+        return Err(Error::wayside(format!(
+            "no backup name stands free beside the entry at {}",
+            target_entry.display()
+        )));
+    };
+    fs::rename(target_entry, &backup).map_err(|exc| {
+        Error::wayside(format!(
+            "the entry at {} cannot be moved aside for its replacement, {exc}",
+            target_entry.display()
+        ))
+    })?;
+    match fs::rename(staged_entry, target_entry) {
+        Ok(()) => remove_entry(&backup),
+        Err(exc) => match fs::rename(&backup, target_entry) {
+            Ok(()) => Err(Error::wayside(format!(
+                "the staged entry for {} cannot be placed, {exc}, \
+                 and the standing entry was restored from its backup",
+                target_entry.display()
+            ))),
+            Err(_) => Err(Error::wayside(format!(
+                "the staged entry for {} cannot be placed, {exc}, \
+                 and the standing entry could not be restored \
+                 and stands at {}",
+                target_entry.display(),
+                backup.display()
+            ))),
+        },
+    }
+}
+
+/// The exchange pass of the overwrite protocol, working one
+/// directory level at a time so a preserved path below the
+/// top level is honoured by descent rather than by a whole
+/// subtree swap. The pass only exchanges and places: the
+/// entries the staging lacks are collected as it goes and
+/// removed by the caller after every exchange has succeeded,
+/// which is the order WS-27 states.
+struct Exchange<'a> {
+    preserve: &'a [String],
+    removals: Vec<PathBuf>,
+    prunes: Vec<PathBuf>,
+}
+
+impl Exchange<'_> {
+    /// Whether a preserved path covers the entry at this
+    /// relative path, the entry itself or an ancestor of it
+    /// being named.
+    fn covered(&self, rel: &str) -> bool {
+        self.preserve
+            .iter()
+            .any(|path| rel == path || rel.starts_with(&format!("{path}/")))
+    }
+
+    /// Whether any preserved path stands strictly below this
+    /// relative path.
+    fn preserve_below(&self, rel: &str) -> bool {
+        self.preserve
+            .iter()
+            .any(|path| path.starts_with(&format!("{rel}/")))
+    }
+
+    /// Exchange the entries of one level: staged entries the
+    /// target lacks are renamed into place and entries
+    /// standing on both sides are exchanged, with preserved
+    /// paths skipped in both directions and partially
+    /// preserved subtrees descended into. Target entries the
+    /// staging lacks are collected for the removal pass, not
+    /// touched here.
+    fn exchange_level(&mut self, staged_dir: &Path, target_dir: &Path, prefix: &str) -> Result<()> {
+        let staged_names = if staged_dir.is_dir() {
+            top_level_names(staged_dir)?
+        } else {
+            Vec::new()
+        };
+        let target_names = if target_dir.is_dir() {
+            top_level_names(target_dir)?
+        } else {
+            Vec::new()
+        };
+        let join = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+        for name in &staged_names {
+            let rel = join(name);
+            if self.covered(&rel) {
+                continue;
+            }
+            let staged_entry = staged_dir.join(name);
+            let target_entry = target_dir.join(name);
+            let target_stands = fs::symlink_metadata(&target_entry).is_ok();
+            if self.preserve_below(&rel) {
+                // A preserved path stands below this entry, so
+                // the entry is exchanged by descent, and both
+                // sides must be directories for the descent to
+                // honour what stands below.
+                let staged_is_dir = staged_entry.is_dir();
+                let target_is_dir =
+                    !target_stands || fs::symlink_metadata(&target_entry).is_ok_and(|m| m.is_dir());
+                if !staged_is_dir || !target_is_dir {
+                    return Err(Error::Target(format!(
+                        "a preserved path stands below {}, which the checkpoint \
+                         does not record as a directory standing over a directory, \
+                         so the overwrite cannot keep it",
+                        py_repr(&rel)
+                    )));
+                }
+                if !target_stands {
+                    fs::create_dir(&target_entry).map_err(|exc| {
+                        Error::wayside(format!(
+                            "the restore target at {} cannot be written, {exc}",
+                            target_entry.display()
+                        ))
+                    })?;
+                }
+                self.exchange_level(&staged_entry, &target_entry, &rel)?;
+            } else if target_stands {
+                exchange_one(&staged_entry, &target_entry)?;
+            } else {
+                fs::rename(&staged_entry, &target_entry).map_err(|exc| {
+                    Error::wayside(format!(
+                        "the staged entry for {} cannot be placed, {exc}",
+                        target_entry.display()
+                    ))
+                })?;
+            }
+        }
+        self.collect_removals(&staged_names, &target_names, target_dir, prefix)
+    }
+
+    /// Collect the target entries of one level that the
+    /// staging lacks, for the removal pass that runs after
+    /// every exchange has succeeded. A target entry with a
+    /// preserved path below it is descended into rather than
+    /// collected whole, and the directory itself is pruned
+    /// afterwards if the removals leave it empty.
+    fn collect_removals(
+        &mut self,
+        staged_names: &[String],
+        target_names: &[String],
+        target_dir: &Path,
+        prefix: &str,
+    ) -> Result<()> {
+        let join = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+        let mut insensitive: Option<bool> = None;
+        for name in target_names {
+            let rel = join(name);
+            if self.covered(&rel) || staged_names.contains(name) {
+                continue;
+            }
+            let target_entry = target_dir.join(name);
+            if self.preserve_below(&rel) {
+                let below_names = if target_entry.is_dir() {
+                    top_level_names(&target_entry)?
+                } else {
+                    Vec::new()
+                };
+                self.collect_removals(&[], &below_names, &target_entry, &rel)?;
+                self.prunes.push(target_entry);
+                continue;
+            }
+            // On a case-insensitive filesystem a target entry
+            // whose name differs from a staged name only in
+            // case is the same entry the exchange already
+            // judged, and it is not removed beside its restored
+            // spelling (WS-27).
+            if staged_names
+                .iter()
+                .any(|staged| staged.eq_ignore_ascii_case(name))
+            {
+                if insensitive.is_none() {
+                    insensitive = Some(dir_is_case_insensitive(target_dir).map_err(|exc| {
+                        Error::wayside(format!(
+                            "the restore target at {} cannot be probed, {exc}",
+                            target_dir.display()
+                        ))
+                    })?);
+                }
+                if insensitive == Some(true) {
+                    continue;
+                }
+            }
+            self.removals.push(target_entry);
+        }
+        Ok(())
+    }
+
+    /// Run the removal pass the exchange collected: every
+    /// collected entry goes, and a directory a preserved path
+    /// passes through is pruned only when the removals left
+    /// it empty, so a directory still holding a preserved
+    /// entry stands.
+    fn remove_collected(self) -> Result<()> {
+        for entry in &self.removals {
+            remove_entry(entry)?;
+        }
+        for dir in &self.prunes {
+            if dir.is_dir() && fs::read_dir(dir).is_ok_and(|mut read| read.next().is_none()) {
+                fs::remove_dir(dir).map_err(|exc| {
+                    Error::wayside(format!(
+                        "the entry at {} cannot be removed, {exc}",
+                        dir.display()
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Re-read one staged payload in the staging directory and
+/// check it against its recorded hash and size (WS-27): the
+/// second verification of the overwrite protocol, judging the
+/// bytes the exchange will place rather than the bytes the
+/// store holds.
+fn check_staged(staging: &Path, rel: &str, sha256: &str, size: i128) -> Result<()> {
+    let path = join_rel(staging, rel);
+    let data = fs::read(&path).map_err(|exc| {
+        Error::wayside(format!(
+            "the staged payload for {rel} cannot be read, {exc}"
+        ))
+    })?;
+    if data.len() as i128 != size || sha256_hex(&data) != sha256 {
+        return Err(Error::Corrupt(format!(
+            "the staged payload for {rel} does not match its recorded \
+             hash and size, so the overwrite is refused and the \
+             target stands as it was found"
+        )));
+    }
+    Ok(())
+}
+
+/// Write into a populated target directory under the two
+/// phase protocol of WS-27: stage the whole restored tree
+/// beside the target and verify every staged payload there,
+/// then exchange the entries one by one.
+fn place_overwrite(
+    target: &Path,
+    manifest: &Manifest,
+    entries: &[(String, Vec<u8>)],
+    memory: &[u8],
+    options: &RestoreOptions,
+) -> Result<()> {
+    // A linked target root refuses on both paths (WS-28).
+    if path_is_link_or_reparse(target) {
+        return Err(Error::Target(format!(
+            "the restore target at {} is a symbolic link, \
+             and restore never writes through a link at the target root",
+            target.display()
+        )));
+    }
+    if target.exists() && !target.is_dir() {
+        return Err(Error::Target(format!(
+            "the restore target at {} exists and is not a directory",
+            target.display()
+        )));
+    }
+    if target.is_dir() {
+        fs::read_dir(target).map_err(|exc| {
+            Error::Target(format!(
+                "the restore target at {} cannot be listed, \
+                 and an overwrite never writes into a directory it cannot list, {exc}",
+                target.display()
+            ))
+        })?;
+    }
+    #[cfg(windows)]
+    for rel in manifest_paths(manifest) {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::Target(format!(
+                "the restore target at {} cannot hold the recorded path {} on Windows",
+                target.display(),
+                py_repr(rel)
+            )));
+        }
+    }
+    if let Some((first, second)) = find_case_collision(manifest) {
+        let insensitive = target_is_case_insensitive(target).map_err(|exc| {
+            Error::wayside(format!(
+                "the restore target at {} cannot be written, {exc}",
+                target.display()
+            ))
+        })?;
+        if insensitive {
+            return Err(Error::Target(format!(
+                "the restore target at {} is on a case insensitive filesystem \
+                 and cannot hold both {} and {}",
+                target.display(),
+                py_repr(&first),
+                py_repr(&second)
+            )));
+        }
+    }
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => {
+            return Err(Error::Target(format!(
+                "the restore target at {} has no parent directory \
+                 to stage an overwrite beside",
+                target.display()
+            )))
+        }
+    };
+    // The staging directory stands beside the target under a
+    // name this run creates, so the exchange and every rename
+    // of it stay on the target's filesystem, and a run never
+    // removes a sibling it did not create in that run (WS-27).
+    fs::create_dir_all(&parent).map_err(|exc| {
+        Error::wayside(format!(
+            "the overwrite staging directory beside the restore \
+             target at {} cannot be created, {exc}",
+            target.display()
+        ))
+    })?;
+    let mut staging: Option<PathBuf> = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".wayside-stage-{}", temporary_hex()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                staging = Some(candidate);
+                break;
+            }
+            Err(exc) if exc.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(exc) => {
+                return Err(Error::wayside(format!(
+                    "the overwrite staging directory beside the restore \
+                     target at {} cannot be created, {exc}",
+                    target.display()
+                )))
+            }
+        }
+    }
+    let Some(staging) = staging else {
+        return Err(Error::wayside(format!(
+            "the overwrite staging directory beside the restore \
+             target at {} cannot be created, no name stands free",
+            target.display()
+        )));
+    };
+    let outcome = overwrite_phases(&staging, target, manifest, entries, memory, options);
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    outcome?;
+    // A completed overwrite removes its own staging directory
+    // whole, with every entry the exchange swapped out of the
+    // target standing in it (WS-27).
+    fs::remove_dir_all(&staging).map_err(|exc| {
+        Error::wayside(format!(
+            "the overwrite staging directory at {} cannot be removed, {exc}",
+            staging.display()
+        ))
+    })?;
+    write_out_files(options, manifest, memory)
+}
+
+/// The two phases of an overwrite once its staging directory
+/// stands: materialize and verify in staging, probe the
+/// filesystem, then exchange.
+fn overwrite_phases(
+    staging: &Path,
+    target: &Path,
+    manifest: &Manifest,
+    entries: &[(String, Vec<u8>)],
+    memory: &[u8],
+    options: &RestoreOptions,
+) -> Result<()> {
+    let staged = (|| -> io::Result<()> {
+        write_entries(staging, entries)?;
+        if options.memory_out.is_none() {
+            fs::write(staging.join(MEMORY_FILE_NAME), memory)?;
+        }
+        if options.env_out.is_none() {
+            fs::write(staging.join(ENV_FILE_NAME), env_text(&manifest.env))?;
+        }
+        for directory in &manifest.directories {
+            fs::create_dir_all(join_rel(staging, directory))?;
+        }
+        Ok(())
+    })();
+    staged.map_err(|exc| {
+        Error::wayside(format!(
+            "the overwrite staging directory at {} cannot be written, {exc}",
+            staging.display()
+        ))
+    })?;
+    for entry in &manifest.files {
+        check_staged(staging, &entry.path, &entry.sha256, entry.size)?;
+    }
+    for database in &manifest.databases {
+        for member in &database.members {
+            check_staged(staging, &member.path, &member.sha256, member.size)?;
+        }
+    }
+    // Exchange and rename are same-filesystem operations, so
+    // a staging directory standing on another filesystem than
+    // the target, which a mount point at the target itself
+    // produces, refuses here as a pre-flight failure with the
+    // target untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let staging_dev = fs::metadata(staging).map(|meta| meta.dev());
+        let target_dev = fs::metadata(target).map(|meta| meta.dev());
+        if let (Ok(staging_dev), Ok(target_dev)) = (staging_dev, target_dev) {
+            if staging_dev != target_dev {
+                return Err(Error::Target(format!(
+                    "the overwrite staging directory at {} stands on a \
+                     different filesystem than the restore target at {}, \
+                     so its entries cannot be exchanged",
+                    staging.display(),
+                    target.display()
+                )));
+            }
+        }
+    }
+    if !target.is_dir() {
+        fs::create_dir_all(target).map_err(|exc| {
+            Error::wayside(format!(
+                "the restore target at {} cannot be written, {exc}",
+                target.display()
+            ))
+        })?;
+    }
+    let mut exchange = Exchange {
+        preserve: &options.preserve,
+        removals: Vec::new(),
+        prunes: Vec::new(),
+    };
+    exchange.exchange_level(staging, target, "")?;
+    exchange.remove_collected()
 }
 
 /// Materialize one checkpoint into the target directory.
@@ -611,8 +1347,26 @@ fn place(
 /// so a corrupt checkpoint leaves the target exactly as it
 /// was found.
 pub fn restore(store: &Path, session: &str, sequence: i64, target: &Path) -> Result<Manifest> {
+    restore_with_options(store, session, sequence, target, &RestoreOptions::default())
+}
+
+/// Materialize one checkpoint under the restore options of
+/// WS-26 and WS-27. The standing restore is this call with
+/// the default options, and its signatures and behaviour are
+/// unchanged for every caller that does not name an option.
+pub fn restore_with_options(
+    store: &Path,
+    session: &str,
+    sequence: i64,
+    target: &Path,
+    options: &RestoreOptions,
+) -> Result<Manifest> {
     validate_session_id(session)?;
     validate_sequence(sequence)?;
+    for path in &options.preserve {
+        validate_preserve_path(path)?;
+    }
+    validate_out_paths(store, target, options)?;
     let manifest = load_manifest(store, session, sequence)?;
     #[cfg(windows)]
     for rel in manifest_paths(&manifest) {
@@ -625,13 +1379,30 @@ pub fn restore(store: &Path, session: &str, sequence: i64, target: &Path) -> Res
         }
     }
     let (entries, memory) = read_verified(store, session, sequence, &manifest)?;
-    place(target, &manifest, &entries, &memory)?;
+    if options.overwrite {
+        place_overwrite(target, &manifest, &entries, &memory, options)?;
+    } else {
+        place(target, &manifest, &entries, &memory, options)?;
+    }
     Ok(manifest)
 }
 
 /// Restore a checkpoint that stands earlier than the newest
 /// one.
 pub fn rewind(store: &Path, session: &str, sequence: i64, target: &Path) -> Result<Manifest> {
+    rewind_with_options(store, session, sequence, target, &RestoreOptions::default())
+}
+
+/// Restore a checkpoint that stands earlier than the newest
+/// one, under the restore options of WS-26 and WS-27, through
+/// the one restore path both commands share.
+pub fn rewind_with_options(
+    store: &Path,
+    session: &str,
+    sequence: i64,
+    target: &Path,
+    options: &RestoreOptions,
+) -> Result<Manifest> {
     validate_session_id(session)?;
     validate_sequence(sequence)?;
     check_session_links(store, session)?;
@@ -653,7 +1424,7 @@ pub fn rewind(store: &Path, session: &str, sequence: i64, target: &Path) -> Resu
     if !sequences.contains(&sequence) {
         return Err(no_checkpoint(store, session, sequence));
     }
-    restore(store, session, sequence, target)
+    restore_with_options(store, session, sequence, target, options)
 }
 
 /// Start a new session whose first checkpoint copies a named
