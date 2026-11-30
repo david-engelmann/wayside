@@ -166,7 +166,7 @@ wayside --store store show demo 1
 
 ### Verify a checkpoint
 
-Verify reads the manifest and re-reads and re-hashes every recorded payload, the files, the memory document, and every database member. It writes nothing and creates nothing, and a payload whose bytes no longer match the record fails the run with a corrupt checkpoint error naming that payload.
+Verify reads the manifest and re-reads and re-hashes every recorded payload, the files, the memory document, and every database member. It writes nothing and creates nothing, and a payload whose bytes no longer match the record fails the run with a corrupt checkpoint error naming that payload. Passing --strict additionally recomputes each recorded database bundle digest from its verified members in bundle order and fails the run with a corrupt checkpoint error when the recorded digest disagrees, while bare verify keeps the WS-23 reading.
 
 ```
 wayside --store store verify demo 1
@@ -293,9 +293,9 @@ Every operation works today from the command line and from the Python binding. A
 
 The limits are stated in the contract and hold in the code. One bundle's standing members may not sum past 268435456 bytes. A bundle's -shm companion is never recorded. Wayside snapshots no database reached through a connection, no file outside the state directory, and no state that lives only inside a running process. It builds no dump or load tooling, no compression, no encryption, and no cross-machine sync, and it runs no daemon and no watcher. A reader written against the wayside-checkpoint/1 format refuses a /2 manifest as corrupt before any byte is placed.
 
-The contract lives in CONTRACT.md. Obligations S1 to S5 stand as the setup record. Obligations WS-1 to WS-10 state the checkpoint store, and WS-11 to WS-19 state the database bundle slice, and WS-20 to WS-24 state the empty directories amendment.
+The contract lives in CONTRACT.md. Obligations S1 to S5 stand as the setup record. Obligations WS-1 to WS-10 state the checkpoint store, and WS-11 to WS-19 state the database bundle slice, and WS-20 to WS-24 state the empty directories amendment, and WS-25 states cross-platform path and case safety, sequence slot integrity, durable standard library store locking, and strict bundle verification.
 
-The continuous integration workflow runs the full suite and the Python binding smoke on every push and pull request, and both checks are required on main.
+The continuous integration workflow runs the full suite across Linux, macOS, and Windows, an msrv check at the manifest floor, and the Python binding smoke on Linux and across a Python 3.9 and 3.13 matrix on every push and pull request, and the Linux suite and Python binding checks are required on main.
 
 Closed perfection rounds are 100 of 100. A round counts only when a full cycle of work and audit and review and red team and approval has closed, and seeding and setup are not rounds.
 

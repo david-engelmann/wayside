@@ -2,12 +2,12 @@
 
 use crate::capture::{
     bound_error, bundle_names, changed_during_capture, join_rel, new_manifest, publish,
-    read_bundle_pass, read_state_tree, readings_agree, validate_declarations, write_entries,
-    StateTreeReader,
+    read_bundle_pass, read_state_tree, readings_agree, temporary_hex, validate_declarations,
+    write_entries, StateTreeReader,
 };
 use crate::errors::{CapturedBundle, Error, Result};
 use crate::helpers::{
-    hex_lowercase, sha256_hex, validate_env, validate_sequence, validate_session_id,
+    hex_lowercase, py_repr, sha256_hex, validate_env, validate_sequence, validate_session_id,
 };
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
@@ -15,7 +15,8 @@ use crate::model::{
 };
 use crate::store::{
     check_session_links, create_checkpoints_dir, load_manifest, locked, no_checkpoint,
-    now_isoformat, published_sequences, read_verified, require_session, verify_payloads,
+    now_isoformat, published_directory_sequences, published_sequences, read_verified,
+    require_session, verify_payloads,
 };
 use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, MEMORY_FILE_NAME};
 use sha2::{Digest, Sha256};
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Record a new checkpoint of the session from the state
 /// directory. The state tree and the declared env pairs and
@@ -150,6 +151,26 @@ fn checkpoint_inner(
             return Err(bound_error(rel));
         }
         shm_paths.insert(format!("{rel}-shm"));
+        let (rel_parent, rel_name) = rel.rsplit_once('/').unwrap_or(("", rel.as_str()));
+        let wal_name = format!("{rel_name}-wal");
+        let journal_name = format!("{rel_name}-journal");
+        let shm_name = format!("{rel_name}-shm");
+        for (seen, _) in &walked {
+            let (seen_parent, seen_name) = seen.rsplit_once('/').unwrap_or(("", seen.as_str()));
+            if seen_parent != rel_parent {
+                continue;
+            }
+            if seen_name.eq_ignore_ascii_case(&shm_name) {
+                shm_paths.insert(seen.clone());
+            } else if (seen_name.eq_ignore_ascii_case(&wal_name) && seen_name != wal_name)
+                || (seen_name.eq_ignore_ascii_case(&journal_name) && seen_name != journal_name)
+            {
+                return Err(Error::wayside(format!(
+                    "the state directory holds {seen} beside the declared database \
+                     {rel}, whose sidecars must use lowercase -wal or -journal"
+                )));
+            }
+        }
     }
     // The walked copies of the bundle member bytes and of the
     // -shm companions are never read again. The two pass proof
@@ -223,7 +244,8 @@ fn checkpoint_inner(
         .collect();
     create_checkpoints_dir(store, session)?;
     let sequences = published_sequences(store, session);
-    let sequence = match sequences.last() {
+    let directories = published_directory_sequences(store, session);
+    let sequence = match directories.last() {
         Some(last) => last.checked_add(1).ok_or_else(|| {
             Error::wayside(format!(
                 "session {session} stands at sequence {last} in the \
@@ -232,7 +254,17 @@ fn checkpoint_inner(
                 store.display()
             ))
         })?,
-        None => 1,
+        None => {
+            // No checkpoint stands as a directory yet, so the
+            // assignment takes the first slot carrying no counted
+            // entry at all, advancing past any damaged slots that
+            // predate the history of the session (WS-25).
+            let mut candidate = 1;
+            while sequences.contains(&candidate) {
+                candidate += 1;
+            }
+            candidate
+        }
     };
     let databases: Vec<DatabaseEntry> = bundles
         .iter()
@@ -291,6 +323,101 @@ fn env_text(env: &BTreeMap<String, String>) -> String {
     text
 }
 
+fn manifest_paths(manifest: &Manifest) -> impl Iterator<Item = &str> {
+    manifest
+        .files
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .chain(
+            manifest
+                .databases
+                .iter()
+                .flat_map(|database| database.members.iter().map(|member| member.path.as_str())),
+        )
+        .chain(manifest.directories.iter().map(String::as_str))
+}
+
+pub(crate) fn find_case_collision(manifest: &Manifest) -> Option<(String, String)> {
+    let mut seen: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    for rel in manifest_paths(manifest) {
+        let mut folded_parent = String::new();
+        for part in rel.split('/') {
+            let folded_part = part.to_lowercase();
+            let key = (folded_parent.clone(), folded_part.clone());
+            match seen.get(&key) {
+                Some((prev_part, prev_rel)) if prev_part != part => {
+                    return Some((prev_rel.clone(), rel.to_string()));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(key, (part.to_string(), rel.to_string()));
+                }
+            }
+            if !folded_parent.is_empty() {
+                folded_parent.push('/');
+            }
+            folded_parent.push_str(&folded_part);
+        }
+    }
+    None
+}
+
+fn probe_target_dir(target: &Path) -> io::Result<PathBuf> {
+    if target.is_dir() {
+        return Ok(target.to_path_buf());
+    }
+    let mut cursor = target.parent();
+    while let Some(ancestor) = cursor {
+        if ancestor.as_os_str().is_empty() {
+            let cwd = Path::new(".");
+            if cwd.is_dir() {
+                return Ok(cwd.to_path_buf());
+            }
+            break;
+        }
+        if ancestor.is_dir() {
+            return Ok(ancestor.to_path_buf());
+        }
+        cursor = ancestor.parent();
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no existing ancestor directory stands for the restore target",
+    ))
+}
+
+fn dir_is_case_insensitive(dir: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) {
+            let res = unsafe { libc::pathconf(c_path.as_ptr(), libc::_PC_CASE_SENSITIVE) };
+            if res == 0 {
+                return Ok(true);
+            }
+            if res >= 1 {
+                return Ok(false);
+            }
+        }
+    }
+    let token = temporary_hex();
+    let lower = dir.join(format!(".wayside-case-{token}-a"));
+    let upper = dir.join(format!(".wayside-case-{token}-A"));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lower)?;
+    drop(file);
+    let insensitive = fs::symlink_metadata(&upper).is_ok();
+    fs::remove_file(&lower)?;
+    Ok(insensitive)
+}
+
+fn target_is_case_insensitive(target: &Path) -> io::Result<bool> {
+    let dir = probe_target_dir(target)?;
+    dir_is_case_insensitive(&dir)
+}
+
 fn place(
     target: &Path,
     manifest: &Manifest,
@@ -324,6 +451,33 @@ fn place(
             }
         }
     }
+    #[cfg(windows)]
+    for rel in manifest_paths(manifest) {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::Target(format!(
+                "the restore target at {} cannot hold the recorded path {} on Windows",
+                target.display(),
+                py_repr(rel)
+            )));
+        }
+    }
+    if let Some((first, second)) = find_case_collision(manifest) {
+        let insensitive = target_is_case_insensitive(target).map_err(|exc| {
+            Error::wayside(format!(
+                "the restore target at {} cannot be written, {exc}",
+                target.display()
+            ))
+        })?;
+        if insensitive {
+            return Err(Error::Target(format!(
+                "the restore target at {} is on a case insensitive filesystem \
+                 and cannot hold both {} and {}",
+                target.display(),
+                py_repr(&first),
+                py_repr(&second)
+            )));
+        }
+    }
     let placed = (|| -> io::Result<()> {
         fs::create_dir_all(target)?;
         write_entries(target, entries)?;
@@ -350,6 +504,16 @@ pub fn restore(store: &Path, session: &str, sequence: i64, target: &Path) -> Res
     validate_session_id(session)?;
     validate_sequence(sequence)?;
     let manifest = load_manifest(store, session, sequence)?;
+    #[cfg(windows)]
+    for rel in manifest_paths(&manifest) {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::Target(format!(
+                "the restore target at {} cannot hold the recorded path {} on Windows",
+                target.display(),
+                py_repr(rel)
+            )));
+        }
+    }
     let (entries, memory) = read_verified(store, session, sequence, &manifest)?;
     place(target, &manifest, &entries, &memory)?;
     Ok(manifest)
@@ -457,7 +621,21 @@ pub fn verify_checkpoint(store: &Path, session: &str, sequence: i64) -> Result<M
     validate_session_id(session)?;
     validate_sequence(sequence)?;
     let manifest = load_manifest(store, session, sequence)?;
-    verify_payloads(store, session, sequence, &manifest)?;
+    verify_payloads(store, session, sequence, &manifest, false)?;
+    Ok(manifest)
+}
+
+/// Strictly verify one checkpoint against its own record
+/// (WS-25): run every payload and manifest check of
+/// verify_checkpoint and also recompute bundle_sha256 from
+/// each database entry's verified member bytes in bundle
+/// order, failing with Error::Corrupt if any recorded
+/// bundle_sha256 disagrees.
+pub fn verify_checkpoint_strict(store: &Path, session: &str, sequence: i64) -> Result<Manifest> {
+    validate_session_id(session)?;
+    validate_sequence(sequence)?;
+    let manifest = load_manifest(store, session, sequence)?;
+    verify_payloads(store, session, sequence, &manifest, true)?;
     Ok(manifest)
 }
 

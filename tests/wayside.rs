@@ -234,6 +234,9 @@ fn checkpoint_refuses_when_the_store_path_is_a_regular_file() {
     );
 }
 
+// Scoped to Unix in WS-S1 because the test stages Unix symlinks
+// via std::os::unix::fs::symlink (WS-25).
+#[cfg(unix)]
 #[test]
 fn checkpoint_refuses_a_symlink_in_the_state_tree() {
     let base = temp_dir("state-link");
@@ -308,6 +311,9 @@ fn checkpoint_refuses_a_dangling_symlink_in_the_state_tree() {
     );
 }
 
+// Scoped to Unix in WS-S1 because the test stages a POSIX FIFO
+// via libc::mkfifo (WS-25).
+#[cfg(unix)]
 #[test]
 fn checkpoint_refuses_a_non_regular_file_in_the_state_tree() {
     let base = temp_dir("state-fifo");
@@ -1616,6 +1622,9 @@ fn cli_refuses_a_non_unicode_argument_without_a_panic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
+// Scoped to Unix in WS-S1 because the six store-link pins below
+// stage Unix symlinks via std::os::unix::fs::symlink (WS-25).
+#[cfg(unix)]
 #[test]
 fn checkpoint_refuses_a_symlinked_session_directory() {
     let base = temp_dir("write-link-session");
@@ -1642,6 +1651,7 @@ fn checkpoint_refuses_a_symlinked_session_directory() {
     assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn reads_refuse_a_symlinked_session_directory() {
     let base = temp_dir("read-link-session");
@@ -1701,6 +1711,7 @@ fn reads_refuse_a_symlinked_session_directory() {
     assert!(!target.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn reads_and_writes_refuse_a_symlinked_checkpoints_directory() {
     let base = temp_dir("link-checkpoints");
@@ -1748,6 +1759,7 @@ fn reads_and_writes_refuse_a_symlinked_checkpoints_directory() {
     assert_eq!(names, ["000001"]);
 }
 
+#[cfg(unix)]
 #[test]
 fn reads_refuse_a_symlinked_sequence_directory() {
     let base = temp_dir("link-sequence");
@@ -1806,6 +1818,7 @@ fn reads_refuse_a_symlinked_sequence_directory() {
     assert!(!target.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn reads_refuse_a_symlinked_manifest() {
     let base = temp_dir("link-manifest");
@@ -1833,6 +1846,7 @@ fn reads_refuse_a_symlinked_manifest() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn restore_refuses_a_symlinked_payload() {
     let base = temp_dir("link-payload");
@@ -2385,6 +2399,9 @@ fn session_ids_ending_in_a_separator_are_refused_trailing_underscore() {
     assert!(matches!(error, Error::InvalidName(_)), "{error:?}");
 }
 
+// Scoped to Unix in WS-S1 because the test stages a POSIX FIFO
+// via libc::mkfifo (WS-25).
+#[cfg(unix)]
 #[test]
 fn cli_memory_fifo_is_refused_promptly() {
     let base = temp_dir("cli-memory-fifo");
@@ -2916,8 +2933,10 @@ fn cli_token_after_the_top_level_separator_is_the_command() {
 // WS-A45 with WS-A26: the help texts print through the same
 // checked writer as command output, so a help print pointed at
 // an unwritable output draws the same output refusal at exit 1
-// as a failed show or list print.
-#[cfg(unix)]
+// as a failed show or list print. Scoped to Linux in WS-S1
+// because run_cli_stdout_full opens /dev/full, while portable
+// Unix closed-pipe pins below cover macOS and Linux (WS-25).
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_help_fails_when_its_output_cannot_be_written() {
     let base = temp_dir("cli-help-full");
@@ -3155,6 +3174,8 @@ fn checkpoint_fails_when_the_state_directory_cannot_be_listed() {
 /// UTF-8 is refused at the walk. On the code this pin was
 /// written against, the name was recorded under its lossy
 /// rendering and restored under that rendering, silently.
+/// Guarded in WS-S1 for macOS APFS, which rejects raw non
+/// UTF-8 filenames at creation with EILSEQ (WS-25).
 #[cfg(unix)]
 #[test]
 fn checkpoint_refuses_a_state_file_whose_name_is_not_valid_utf8() {
@@ -3166,7 +3187,12 @@ fn checkpoint_refuses_a_state_file_whose_name_is_not_valid_utf8() {
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("plain.txt"), b"plain").unwrap();
     let bad = std::ffi::OsString::from_vec(b"bad-\xff.txt".to_vec());
-    std::fs::write(state.join(bad), b"bad bytes").unwrap();
+    if let Err(err) = std::fs::write(state.join(bad), b"bad bytes") {
+        if common::non_utf8_filename_unsupported(&err) {
+            return;
+        }
+        panic!("unexpected write failure: {err}");
+    }
     let error = expect_error(checkpoint(&store, "alpha", &state, None, b""));
     assert!(matches!(error, Error::Wayside(_)), "{error:?}");
     assert!(
@@ -3185,7 +3211,9 @@ fn checkpoint_refuses_a_state_file_whose_name_is_not_valid_utf8() {
 /// WS-A27: the directory shape of the same refusal. On the
 /// code this pin was written against, the directory's name
 /// was recorded under its lossy rendering and its payload
-/// restored under that rendering.
+/// restored under that rendering. Guarded in WS-S1 for macOS
+/// APFS, which rejects raw non UTF-8 directory names at
+/// creation with EILSEQ (WS-25).
 #[cfg(unix)]
 #[test]
 fn checkpoint_refuses_a_state_directory_whose_name_is_not_valid_utf8() {
@@ -3196,7 +3224,12 @@ fn checkpoint_refuses_a_state_directory_whose_name_is_not_valid_utf8() {
     let state = base.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let dir = state.join(std::ffi::OsString::from_vec(b"bad-\xfe".to_vec()));
-    std::fs::create_dir_all(&dir).unwrap();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        if common::non_utf8_filename_unsupported(&err) {
+            return;
+        }
+        panic!("unexpected create_dir_all failure: {err}");
+    }
     std::fs::write(dir.join("inner.txt"), b"inner").unwrap();
     let error = expect_error(checkpoint(&store, "alpha", &state, None, b""));
     assert!(matches!(error, Error::Wayside(_)), "{error:?}");
@@ -3208,6 +3241,9 @@ fn checkpoint_refuses_a_state_directory_whose_name_is_not_valid_utf8() {
     assert!(!checkpoint_dir(&store, "alpha", 1).exists());
 }
 
+// Scoped to Unix in WS-S1 because the test stages a Unix symlink
+// via std::os::unix::fs::symlink (WS-25).
+#[cfg(unix)]
 #[test]
 fn cli_memory_symlink_is_refused_with_its_own_message() {
     let base = temp_dir("cli-memory-link");
@@ -3375,8 +3411,9 @@ fn manifest_bytes_match_the_python_layout_for_non_ascii_content() {
 /// WS-A26: run the command line with its standard output
 /// pointed at /dev/full, a device whose every write fails, so
 /// an output failure is staged exactly, with no race against
-/// a closing reader.
-#[cfg(unix)]
+/// a closing reader. Scoped to Linux in WS-S1 alongside
+/// portable Unix closed-pipe helpers below (WS-25).
+#[cfg(target_os = "linux")]
 fn run_cli_stdout_full(store: &Path, args: &[&str]) -> CliOutput {
     use std::io::Read;
 
@@ -3412,7 +3449,9 @@ fn run_cli_stdout_full(store: &Path, args: &[&str]) -> CliOutput {
 /// was written against, the show print panicked on the failed
 /// write: the process died at exit 101 with a panic line on
 /// stderr, for a command whose work had already succeeded.
-#[cfg(unix)]
+/// Scoped to Linux in WS-S1 for /dev/full alongside the
+/// portable Unix closed-pipe pin below (WS-25).
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_show_with_an_unwritable_output_fails_with_a_typed_error() {
     let base = temp_dir("cli-full-show");
@@ -3432,7 +3471,9 @@ fn cli_show_with_an_unwritable_output_fails_with_a_typed_error() {
 
 /// WS-A26: the list loop's prints fail the same typed way,
 /// the whole listing assembled before the one checked write.
-#[cfg(unix)]
+/// Scoped to Linux in WS-S1 for /dev/full alongside the
+/// portable Unix closed-pipe pin below (WS-25).
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_list_with_an_unwritable_output_fails_with_a_typed_error() {
     let base = temp_dir("cli-full-list");
@@ -3452,7 +3493,9 @@ fn cli_list_with_an_unwritable_output_fails_with_a_typed_error() {
 
 /// Run the command line with both standard streams
 /// redirected to /dev/full and return the exit status.
-#[cfg(unix)]
+/// Scoped to Linux in WS-S1 alongside the portable Unix
+/// closed-pipe pin below (WS-25).
+#[cfg(target_os = "linux")]
 fn run_cli_both_full(args: &[&str]) -> i32 {
     use std::process::Stdio;
 
@@ -3478,8 +3521,9 @@ fn run_cli_both_full(args: &[&str]) -> i32 {
 /// and the typed exit code still carries the failure. On
 /// the code this pin was written against, eprintln!
 /// panicked on the failed stderr write and the command
-/// exited 101.
-#[cfg(unix)]
+/// exited 101. Scoped to Linux in WS-S1 for /dev/full
+/// alongside the portable Unix closed-pipe pin below (WS-25).
+#[cfg(target_os = "linux")]
 #[test]
 fn cli_show_with_both_streams_unwritable_keeps_the_typed_exit() {
     let base = temp_dir("cli-both-full");
@@ -3487,6 +3531,83 @@ fn cli_show_with_both_streams_unwritable_keeps_the_typed_exit() {
     let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
     checkpoint(&store, "alpha", &state, None, b"").unwrap();
     let status = run_cli_both_full(&["--store", store.to_str().unwrap(), "show", "alpha", "1"]);
+    assert_eq!(status, 1);
+}
+
+#[cfg(unix)]
+fn run_cli_stdout_closed_pipe(store: &Path, args: &[&str]) -> CliOutput {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wayside"))
+        .arg("--store")
+        .arg(store)
+        .args(args)
+        .stdout(common::closed_pipe_stdio())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    CliOutput {
+        status: status.code().unwrap_or(-1),
+        stdout: String::new(),
+        stderr,
+    }
+}
+
+/// WS-25 portable Unix unwritable-stdout pin: writing CLI
+/// output to a pipe whose read end is closed fails with
+/// EPIPE on macOS and Linux alike, and show, list, and help
+/// report a clean typed error at exit 1 with no panic.
+#[cfg(unix)]
+#[test]
+fn cli_show_and_list_and_help_with_closed_pipe_stdout_fail_with_typed_error() {
+    let base = temp_dir("cli-epipe-out");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+
+    for call in [
+        &["show", "alpha", "1"][..],
+        &["list", "alpha"][..],
+        &["--help"][..],
+        &["checkpoint", "--help"][..],
+    ] {
+        let out = run_cli_stdout_closed_pipe(&store, call);
+        assert_eq!(out.status, 1, "{call:?}: {}", out.stderr);
+        assert!(
+            out.stderr.starts_with("error: "),
+            "{call:?}: {}",
+            out.stderr
+        );
+        assert!(
+            out.stderr.contains("cannot be written"),
+            "{call:?}: {}",
+            out.stderr
+        );
+        assert!(!out.stderr.contains("panicked"), "{call:?}: {}", out.stderr);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_show_with_both_streams_closed_pipes_keeps_the_typed_exit() {
+    let base = temp_dir("cli-epipe-both");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_wayside"))
+        .args(["--store", store.to_str().unwrap(), "show", "alpha", "1"])
+        .stdout(common::closed_pipe_stdio())
+        .stderr(common::closed_pipe_stdio())
+        .status()
+        .unwrap()
+        .code()
+        .unwrap_or(-1);
     assert_eq!(status, 1);
 }
 
@@ -3882,5 +4003,581 @@ fn a_forked_manifest_with_an_extra_forked_from_key_is_refused() {
             .message()
             .contains("the forked_from entry does not carry exactly session and sequence"),
         "{error:?}"
+    );
+}
+
+// WS-25 (Slice WS-S1): Cross-platform path safety, case-insensitive
+// reserved names, case-colliding target restore refusal, sequence
+// slot symlink/file detection, and StoreLock O_NOFOLLOW + mid-flight
+// unlink verification.
+
+#[test]
+fn path_predicates_cover_colons_drive_prefixes_devices_and_trailing_chars() {
+    assert!(wayside::path_is_unsafe("C:/escaped"));
+    assert!(wayside::path_is_unsafe("C:foo"));
+    assert!(wayside::path_is_unsafe("sub/a:b"));
+    assert!(!wayside::path_is_unsafe("sub/normal.txt"));
+
+    for bad in [
+        "CON",
+        "con",
+        "prn.txt",
+        "Aux.tar.gz",
+        "sub/nul",
+        "COM1",
+        "com9.log",
+        "LPT1",
+        "lpt9.dat",
+        "NUL .txt",
+        "trailing.",
+        "trailing ",
+        "dir./file.txt",
+        "dir /file.txt",
+    ] {
+        assert!(wayside::path_has_windows_hazard(bad), "{bad}");
+    }
+    for good in [
+        "console.txt",
+        "COM0",
+        "COM10",
+        "LPT0",
+        "LPT10",
+        ".hidden",
+        "sub/.gitkeep",
+        "normal file.txt",
+    ] {
+        assert!(!wayside::path_has_windows_hazard(good), "{good}");
+    }
+}
+
+#[test]
+fn manifest_and_declarations_reject_colon_and_drive_prefix_paths() {
+    let base = temp_dir("ws25-drive-prefix");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    std::fs::create_dir_all(state.join("empty")).unwrap();
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+
+    for bad_path in ["C:/escaped", "C:foo", "sub/a:b"] {
+        damage_manifest_json(&store, "alpha", 1, &|value| {
+            value["files"][0]["path"] = serde_json::json!(bad_path);
+        });
+        let err = expect_error(show(&store, "alpha", 1));
+        assert!(matches!(err, Error::Corrupt(_)), "{bad_path}: {err:?}");
+        assert!(
+            err.message().contains("not a safe relative path"),
+            "{bad_path}: {}",
+            err.message()
+        );
+        let target = base.join("target-files");
+        let restore_err = expect_error(restore(&store, "alpha", 1, &target));
+        assert!(
+            matches!(restore_err, Error::Corrupt(_)),
+            "{bad_path}: {restore_err:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    // Restore valid files[0] and damage directories[0] with Windows drive-prefix paths.
+    damage_manifest_json(&store, "alpha", 1, &|value| {
+        value["files"][0]["path"] = serde_json::json!("a.txt");
+    });
+    assert_eq!(show(&store, "alpha", 1).unwrap().sequence, 1);
+
+    for bad_dir in ["C:/escaped", "C:foo"] {
+        damage_manifest_json(&store, "alpha", 1, &|value| {
+            value["directories"][0] = serde_json::json!(bad_dir);
+        });
+        let err = expect_error(show(&store, "alpha", 1));
+        assert!(matches!(err, Error::Corrupt(_)), "{bad_dir}: {err:?}");
+        let target = base.join("target-dirs");
+        let restore_err = expect_error(restore(&store, "alpha", 1, &target));
+        assert!(
+            matches!(restore_err, Error::Corrupt(_)),
+            "{bad_dir}: {restore_err:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    // Declared database path carrying ':' is refused before touching the store.
+    let db_err = expect_error(wayside::checkpoint_with_databases(
+        &base.join("db-store"),
+        "alpha",
+        &state,
+        None,
+        b"",
+        &["C:/escaped".to_string()],
+    ));
+    assert!(matches!(db_err, Error::Wayside(_)), "{db_err:?}");
+    assert!(!base.join("db-store").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn capture_rejects_a_state_entry_carrying_a_colon() {
+    let base = temp_dir("ws25-state-colon");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("plain.txt", b"plain")]);
+    if std::fs::write(state.join("a:b.txt"), b"colon").is_err() {
+        return;
+    }
+    let err = expect_error(checkpoint(&store, "alpha", &state, None, b""));
+    assert!(matches!(err, Error::Wayside(_)), "{err:?}");
+    assert!(
+        err.message().contains("carries a colon"),
+        "{}",
+        err.message()
+    );
+    assert!(!checkpoint_dir(&store, "alpha", 1).exists());
+}
+
+#[test]
+fn reserved_names_are_refused_case_insensitively_at_capture_and_manifest_load() {
+    let base = temp_dir("ws25-case-reserved");
+    let store = base.join("store");
+
+    // 1. State files named WAYSIDE.ENV or Wayside.Memory are refused at capture.
+    for reserved in ["WAYSIDE.ENV", "Wayside.Memory"] {
+        let state = make_state(&base.join(format!("file-{reserved}")), &[(reserved, b"x")]);
+        let err = expect_error(checkpoint(&store, "alpha", &state, None, b""));
+        assert!(matches!(err, Error::Wayside(_)), "{reserved}: {err:?}");
+        assert!(
+            err.message().contains("name restore writes"),
+            "{reserved}: {}",
+            err.message()
+        );
+    }
+
+    // 2. Top-level state directories named WAYSIDE.ENV or Wayside.Memory are refused at capture.
+    for reserved in ["WAYSIDE.ENV", "Wayside.Memory"] {
+        let state = base.join(format!("dir-{reserved}"));
+        std::fs::create_dir_all(state.join(reserved)).unwrap();
+        let err = expect_error(checkpoint(&store, "alpha", &state, None, b""));
+        assert!(matches!(err, Error::Wayside(_)), "{reserved}: {err:?}");
+        assert!(
+            err.message().contains("name restore writes"),
+            "{reserved}: {}",
+            err.message()
+        );
+    }
+
+    // 3. Database declarations naming WAYSIDE.ENV or Wayside.Memory/app.db are refused before touching the store.
+    let clean_state = make_state(&base.join("clean-db-state"), &[("plain.txt", b"plain")]);
+    std::fs::create_dir_all(clean_state.join("empty")).unwrap();
+    for bad_decl in ["WAYSIDE.ENV", "Wayside.Memory/app.db"] {
+        let db_err = expect_error(wayside::checkpoint_with_databases(
+            &base.join("reserved-db-store"),
+            "alpha",
+            &clean_state,
+            None,
+            b"",
+            &[bad_decl.to_string()],
+        ));
+        assert!(
+            matches!(db_err, Error::Wayside(_)),
+            "{bad_decl}: {db_err:?}"
+        );
+        assert!(
+            db_err.message().contains("restore writes"),
+            "{bad_decl}: {}",
+            db_err.message()
+        );
+        assert!(!base.join("reserved-db-store").exists());
+    }
+
+    // 4. Nested occurrences like nested/WAYSIDE.ENV remain legal.
+    let nested = make_state(
+        &base.join("nested-ok"),
+        &[
+            ("nested/WAYSIDE.ENV", b"ok env"),
+            ("nested/Wayside.Memory", b"ok mem"),
+        ],
+    );
+    std::fs::create_dir_all(nested.join("empty")).unwrap();
+    let ok_manifest = checkpoint(&store, "alpha", &nested, None, b"").unwrap();
+    assert_eq!(ok_manifest.sequence, 1);
+
+    // 5. Manifest load and restore refuse WAYSIDE.ENV, Wayside.Memory, and WAYSIDE.ENV/sub.txt in files.
+    for bad in ["WAYSIDE.ENV", "Wayside.Memory", "WAYSIDE.ENV/sub.txt"] {
+        damage_manifest_json(&store, "alpha", 1, &|value| {
+            value["files"][0]["path"] = serde_json::json!(bad);
+        });
+        let err = expect_error(show(&store, "alpha", 1));
+        assert!(matches!(err, Error::Corrupt(_)), "{bad}: {err:?}");
+        let target = base.join("target-reserved-files");
+        let restore_err = expect_error(restore(&store, "alpha", 1, &target));
+        assert!(
+            matches!(restore_err, Error::Corrupt(_)),
+            "{bad}: {restore_err:?}"
+        );
+        assert!(!target.exists());
+    }
+
+    // Restore valid files[0] and prove manifest.directories also refuses WAYSIDE.ENV and Wayside.Memory/sub.
+    damage_manifest_json(&store, "alpha", 1, &|value| {
+        value["files"][0]["path"] = serde_json::json!("nested/WAYSIDE.ENV");
+    });
+    assert_eq!(show(&store, "alpha", 1).unwrap().sequence, 1);
+    for bad_dir in ["WAYSIDE.ENV", "Wayside.Memory", "Wayside.Memory/sub"] {
+        damage_manifest_json(&store, "alpha", 1, &|value| {
+            value["directories"][0] = serde_json::json!(bad_dir);
+        });
+        let err = expect_error(show(&store, "alpha", 1));
+        assert!(matches!(err, Error::Corrupt(_)), "{bad_dir}: {err:?}");
+        let target = base.join("target-reserved-dirs");
+        let restore_err = expect_error(restore(&store, "alpha", 1, &target));
+        assert!(
+            matches!(restore_err, Error::Corrupt(_)),
+            "{bad_dir}: {restore_err:?}"
+        );
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn restore_and_rewind_refuse_case_colliding_paths_and_parent_segments_on_case_insensitive_target() {
+    let base = temp_dir("ws25-case-collide");
+    let store = base.join("store");
+    let payload = b"shared bytes";
+    let digest = sha256_hex(payload);
+    let state = make_state(&base.join("state"), &[("Readme.md", payload)]);
+    checkpoint(&store, "alpha", &state, None, b"mem").unwrap();
+    checkpoint(&store, "alpha", &state, None, b"mem").unwrap();
+
+    // Case 1: top-level leaf collision ("Readme.md" vs "readme.md").
+    let ck1_files = checkpoint_dir(&store, "alpha", 1).join("files");
+    std::fs::write(ck1_files.join("readme.md"), payload).unwrap();
+    damage_manifest_json(&store, "alpha", 1, &|value| {
+        value["files"] = serde_json::json!([
+            {
+                "path": "Readme.md",
+                "sha256": digest,
+                "size": payload.len()
+            },
+            {
+                "path": "readme.md",
+                "sha256": digest,
+                "size": payload.len()
+            }
+        ]);
+    });
+
+    // Case 2: nested parent-directory case collision ("Sub/a.txt" vs "sub/b.txt").
+    let state_nested = make_state(&base.join("state-nested"), &[("Sub/a.txt", payload)]);
+    checkpoint(&store, "beta", &state_nested, None, b"mem").unwrap();
+    let beta_files = checkpoint_dir(&store, "beta", 1).join("files");
+    std::fs::create_dir_all(beta_files.join("sub")).unwrap();
+    std::fs::write(beta_files.join("sub").join("b.txt"), payload).unwrap();
+    damage_manifest_json(&store, "beta", 1, &|value| {
+        value["files"] = serde_json::json!([
+            {
+                "path": "Sub/a.txt",
+                "sha256": digest,
+                "size": payload.len()
+            },
+            {
+                "path": "sub/b.txt",
+                "sha256": digest,
+                "size": payload.len()
+            }
+        ]);
+    });
+
+    let probe_lower = base.join("fs-probe-lower");
+    let probe_upper = base.join("FS-PROBE-LOWER");
+    std::fs::write(&probe_lower, b"1").unwrap();
+    let fs_is_case_insensitive = probe_upper.exists();
+    std::fs::remove_file(&probe_lower).unwrap();
+
+    let target = base.join("restored");
+    let nested_target = base.join("restored-nested");
+    if fs_is_case_insensitive {
+        let err = expect_error(restore(&store, "alpha", 1, &target));
+        assert!(matches!(err, Error::Target(_)), "{err:?}");
+        assert!(
+            err.message().contains("case insensitive filesystem"),
+            "{}",
+            err.message()
+        );
+        assert!(!target.exists(), "target must stay absent after refusal");
+
+        let rewind_target = base.join("rewound");
+        let rewind_err = expect_error(rewind(&store, "alpha", 1, &rewind_target));
+        assert!(matches!(rewind_err, Error::Target(_)), "{rewind_err:?}");
+        assert!(!rewind_target.exists());
+
+        let nested_err = expect_error(restore(&store, "beta", 1, &nested_target));
+        assert!(matches!(nested_err, Error::Target(_)), "{nested_err:?}");
+        assert!(
+            nested_err.message().contains("'Sub/a.txt'")
+                && nested_err.message().contains("'sub/b.txt'"),
+            "{}",
+            nested_err.message()
+        );
+        assert!(!nested_target.exists());
+
+        // An existing empty target is checked directly, stays empty, and leaves zero probe residue.
+        let empty_target = base.join("empty-target");
+        std::fs::create_dir_all(&empty_target).unwrap();
+        let empty_err = expect_error(restore(&store, "alpha", 1, &empty_target));
+        assert!(matches!(empty_err, Error::Target(_)), "{empty_err:?}");
+        assert_eq!(std::fs::read_dir(&empty_target).unwrap().count(), 0);
+        for entry in std::fs::read_dir(&base).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".wayside-case-"),
+                "probe residue left behind: {name}"
+            );
+        }
+    } else {
+        restore(&store, "alpha", 1, &target).unwrap();
+        assert_eq!(std::fs::read(target.join("Readme.md")).unwrap(), payload);
+        assert_eq!(std::fs::read(target.join("readme.md")).unwrap(), payload);
+        restore(&store, "beta", 1, &nested_target).unwrap();
+        assert_eq!(
+            std::fs::read(nested_target.join("Sub/a.txt")).unwrap(),
+            payload
+        );
+        assert_eq!(
+            std::fs::read(nested_target.join("sub/b.txt")).unwrap(),
+            payload
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn restore_and_verify_and_fork_refuse_windows_reserved_device_stems() {
+    let base = temp_dir("ws25-win32-device");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("plain.txt", b"plain")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    // Stage CON.txt in files: restore must fail with Error::Target before read_verified opens CON.txt,
+    // and verify/fork must fail with Error::Corrupt before opening CON.txt.
+    damage_manifest_json(&store, "alpha", 1, &|value| {
+        value["files"][0]["path"] = serde_json::json!("CON.txt");
+    });
+    let target = base.join("target");
+    let err = expect_error(restore(&store, "alpha", 1, &target));
+    assert!(matches!(err, Error::Target(_)), "{err:?}");
+    assert!(!target.exists());
+    assert!(matches!(
+        expect_error(wayside::verify_checkpoint(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(wayside::verify_checkpoint_strict(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(fork(&store, "alpha", 1, "beta")),
+        Error::Corrupt(_)
+    ));
+
+    // Also test directories carrying aux.txt.
+    damage_manifest_json(&store, "alpha", 1, &|value| {
+        value["files"][0]["path"] = serde_json::json!("plain.txt");
+        value["format"] = serde_json::json!("wayside-checkpoint/2");
+        value["directories"] = serde_json::json!(["aux.txt"]);
+    });
+    let dir_err = expect_error(restore(&store, "alpha", 1, &target));
+    assert!(matches!(dir_err, Error::Target(_)), "{dir_err:?}");
+    assert!(!target.exists());
+    assert!(matches!(
+        expect_error(wayside::verify_checkpoint(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_symlink_at_sequence_slot_is_refused_as_corrupt_across_all_operations() {
+    let base = temp_dir("ws25-broken-seq-link");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let ck_dir = store.join("sessions").join("alpha").join("checkpoints");
+    std::fs::create_dir_all(&ck_dir).unwrap();
+    std::os::unix::fs::symlink(base.join("nowhere"), ck_dir.join("000001")).unwrap();
+
+    // Next checkpoint advances past damaged slot 1 to sequence 2, allowing rewind to target slot 1 too.
+    let manifest = checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    assert_eq!(manifest.sequence, 2);
+
+    assert!(matches!(
+        expect_error(list_checkpoints(&store, "alpha")),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(show(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(wayside::verify_checkpoint(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(restore(&store, "alpha", 1, &base.join("restore-target"))),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(rewind(&store, "alpha", 1, &base.join("rewind-target"))),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(fork(&store, "alpha", 1, "beta")),
+        Error::Corrupt(_)
+    ));
+    assert!(!base.join("restore-target").exists());
+    assert!(!base.join("rewind-target").exists());
+}
+
+#[test]
+fn regular_file_at_sequence_slot_is_refused_as_corrupt_across_all_operations() {
+    let base = temp_dir("ws25-file-seq-slot");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let ck_dir = store.join("sessions").join("alpha").join("checkpoints");
+    std::fs::create_dir_all(&ck_dir).unwrap();
+    std::fs::write(ck_dir.join("000001"), b"not a directory").unwrap();
+
+    let manifest = checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    assert_eq!(manifest.sequence, 2);
+
+    assert!(matches!(
+        expect_error(list_checkpoints(&store, "alpha")),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(show(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(wayside::verify_checkpoint(&store, "alpha", 1)),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(restore(&store, "alpha", 1, &base.join("restore-target"))),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(rewind(&store, "alpha", 1, &base.join("rewind-target"))),
+        Error::Corrupt(_)
+    ));
+    assert!(matches!(
+        expect_error(fork(&store, "alpha", 1, "beta")),
+        Error::Corrupt(_)
+    ));
+    assert!(!base.join("restore-target").exists());
+    assert!(!base.join("rewind-target").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_at_wayside_lock_is_refused_as_corrupt_by_checkpoint_and_fork() {
+    let base = temp_dir("ws25-lock-symlink");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+
+    let lock_path = store.join("wayside.lock");
+    let outside = base.join("outside.lock");
+    std::fs::write(&outside, b"outside").unwrap();
+    std::fs::remove_file(&lock_path).unwrap();
+    std::os::unix::fs::symlink(&outside, &lock_path).unwrap();
+
+    let ck_err = expect_error(checkpoint(&store, "alpha", &state, None, b""));
+    assert!(matches!(ck_err, Error::Corrupt(_)), "{ck_err:?}");
+    assert!(
+        ck_err.message().contains("the lock file"),
+        "{}",
+        ck_err.message()
+    );
+    let fork_err = expect_error(fork(&store, "alpha", 1, "beta"));
+    assert!(matches!(fork_err, Error::Corrupt(_)), "{fork_err:?}");
+
+    // Dangling symlink at wayside.lock is also refused as Corrupt without creating the target.
+    std::fs::remove_file(&lock_path).unwrap();
+    let dangling_target = base.join("never-created.lock");
+    std::os::unix::fs::symlink(&dangling_target, &lock_path).unwrap();
+    let dangling_err = expect_error(checkpoint(&store, "alpha", &state, None, b""));
+    assert!(
+        matches!(dangling_err, Error::Corrupt(_)),
+        "{dangling_err:?}"
+    );
+    assert!(!dangling_target.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn store_lock_detects_mid_flight_unlink_and_waits_on_replacement_inode() {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let base = temp_dir("ws25-lock-unlink");
+    let store = base.join("store");
+    std::fs::create_dir_all(&store).unwrap();
+    let lock_path = store.join("wayside.lock");
+
+    // Open and lock initial wayside.lock inode I_1.
+    let first_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    first_lock.lock().unwrap();
+    let first_ino = first_lock.metadata().unwrap().ino();
+
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let start_barrier = Arc::new(Barrier::new(2));
+    let start_bg = Arc::clone(&start_barrier);
+    let finished = Arc::new(AtomicBool::new(false));
+    let finished_bg = Arc::clone(&finished);
+    let store_bg = store.clone();
+    let state_bg = state.clone();
+
+    let waiter = std::thread::spawn(move || {
+        start_bg.wait();
+        let manifest = checkpoint(&store_bg, "alpha", &state_bg, None, b"").unwrap();
+        finished_bg.store(true, Ordering::SeqCst);
+        manifest
+    });
+
+    // Barrier guarantees the waiter thread is live and entering checkpoint immediately.
+    start_barrier.wait();
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(!finished.load(Ordering::SeqCst));
+
+    // Unlink I_1 while waiter is blocked on it, then create and lock replacement I_2.
+    std::fs::remove_file(&lock_path).unwrap();
+    let second_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    second_lock.lock().unwrap();
+    let second_ino = second_lock.metadata().unwrap().ino();
+    assert_ne!(first_ino, second_ino);
+
+    // Release I_1: waiter wakes, sees I_1 != I_2 via (dev, ino), and must now block on I_2.
+    first_lock.unlock().unwrap();
+    drop(first_lock);
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !finished.load(Ordering::SeqCst),
+        "waiter entered critical section on unlinked inode while replacement lock stood held"
+    );
+
+    // Release I_2: waiter now acquires I_2 and publishes sequence 1.
+    second_lock.unlock().unwrap();
+    let manifest = waiter.join().unwrap();
+    assert_eq!(manifest.sequence, 1);
+    assert_eq!(
+        std::fs::symlink_metadata(&lock_path).unwrap().ino(),
+        second_ino
     );
 }
