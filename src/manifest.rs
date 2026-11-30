@@ -5,7 +5,7 @@ use crate::errors::{Error, Result};
 use crate::helpers::{py_repr, validate_env_pairs, validate_session_id};
 use crate::model::{DatabaseEntry, DatabaseMember, FileEntry, ForkRef, Manifest, MemoryEntry};
 use crate::reader::StrictValue;
-use crate::{is_reserved_top_level, FORMAT_NAME, FORMAT_V2};
+use crate::{is_reserved_top_level, FORMAT_NAME, FORMAT_V2, FORMAT_V3};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::{Component, Path};
@@ -26,6 +26,23 @@ fn object_get<'a>(entries: &'a [(String, StrictValue)], key: &str) -> Option<&'a
 /// one behind the count.
 fn has_exact_fields(pairs: &[(String, StrictValue)], keys: &[&str]) -> bool {
     pairs.len() == keys.len() && keys.iter().all(|key| object_get(pairs, key).is_some())
+}
+
+/// Whether an object's pairs carry the required fields and
+/// no field outside the required and optional sets (WS-29):
+/// the /3 entry shape, where the conditional executable
+/// field of WS-32 may stand beside the required three.
+fn has_fields_with_optional(
+    pairs: &[(String, StrictValue)],
+    required: &[&str],
+    optional: &[&str],
+) -> bool {
+    pairs.len() >= required.len()
+        && pairs.len() <= required.len() + optional.len()
+        && required.iter().all(|key| object_get(pairs, key).is_some())
+        && pairs
+            .iter()
+            .all(|(key, _)| required.contains(&key.as_str()) || optional.contains(&key.as_str()))
 }
 
 fn value_repr(value: &StrictValue) -> String {
@@ -243,6 +260,7 @@ fn validate_databases(
     value: &StrictValue,
     path: &Path,
     file_paths: &[String],
+    is_v3: bool,
 ) -> Result<Vec<DatabaseEntry>> {
     let items = match value {
         StrictValue::Array(items) => items,
@@ -300,7 +318,13 @@ fn validate_databases(
         for member in member_values.iter() {
             let member_pairs = match member {
                 StrictValue::Object(pairs)
-                    if has_exact_fields(pairs, &["path", "sha256", "size"]) =>
+                    if has_exact_fields(pairs, &["path", "sha256", "size"])
+                        || (is_v3
+                            && has_fields_with_optional(
+                                pairs,
+                                &["path", "sha256", "size"],
+                                &["executable"],
+                            )) =>
                 {
                     pairs
                 }
@@ -351,10 +375,24 @@ fn validate_databases(
                 path,
                 &format!("database member entry for {member_rel}"),
             )?;
+            let member_executable = match object_get(member_pairs, "executable") {
+                None => false,
+                Some(StrictValue::Bool(true)) => true,
+                Some(_) => {
+                    return Err(corrupt(
+                        path,
+                        &format!(
+                            "the executable field of the database member \
+                             entry for {member_rel} is not the value true"
+                        ),
+                    ))
+                }
+            };
             members.push(DatabaseMember {
                 path: member_rel,
                 sha256: sha,
                 size,
+                executable: member_executable,
             });
         }
         database_paths.push(rel.clone());
@@ -527,13 +565,18 @@ pub(crate) fn validate_manifest(
         object_get(entries, "format"),
         Some(StrictValue::Str(text)) if text == FORMAT_V2
     );
+    let is_v3 = matches!(
+        object_get(entries, "format"),
+        Some(StrictValue::Str(text)) if text == FORMAT_V3
+    );
     let keys_sound = MANIFEST_KEYS
         .iter()
         .all(|key| object_get(entries, key).is_some())
         && entries.iter().all(|(key, _)| {
             MANIFEST_KEYS.contains(&key.as_str())
                 || key == "forked_from"
-                || (is_v2 && (key == "databases" || key == "directories"))
+                || ((is_v2 || is_v3) && (key == "databases" || key == "directories"))
+                || (is_v3 && (key == "note" || key == "lease_epoch"))
         })
         && (!is_v2
             || object_get(entries, "databases").is_some()
@@ -542,7 +585,8 @@ pub(crate) fn validate_manifest(
         return Err(corrupt(path, "the field set is not the recorded one"));
     }
     match object_get(entries, "format") {
-        Some(StrictValue::Str(text)) if text == FORMAT_NAME || text == FORMAT_V2 => {}
+        Some(StrictValue::Str(text))
+            if text == FORMAT_NAME || text == FORMAT_V2 || text == FORMAT_V3 => {}
         _ => return Err(corrupt(path, &format!("the format is not {FORMAT_NAME}"))),
     }
     match object_get(entries, "session") {
@@ -615,7 +659,15 @@ pub(crate) fn validate_manifest(
     let mut seen: Vec<String> = Vec::new();
     for entry in file_values {
         let pair = match entry {
-            StrictValue::Object(pairs) if has_exact_fields(pairs, &["path", "sha256", "size"]) => {
+            StrictValue::Object(pairs)
+                if has_exact_fields(pairs, &["path", "sha256", "size"])
+                    || (is_v3
+                        && has_fields_with_optional(
+                            pairs,
+                            &["path", "sha256", "size"],
+                            &["executable"],
+                        )) =>
+            {
                 pairs
             }
             _ => {
@@ -636,11 +688,25 @@ pub(crate) fn validate_manifest(
             path,
             &format!("file entry for {rel}"),
         )?;
+        let executable = match object_get(pair, "executable") {
+            None => false,
+            Some(StrictValue::Bool(true)) => true,
+            Some(_) => {
+                return Err(corrupt(
+                    path,
+                    &format!(
+                        "the executable field of the file entry for {rel} \
+                         is not the value true"
+                    ),
+                ))
+            }
+        };
         seen.push(rel.clone());
         files.push(FileEntry {
             path: rel,
             sha256: sha,
             size,
+            executable,
         });
     }
     if !paths_in_order_without_repeats(&seen) {
@@ -649,12 +715,17 @@ pub(crate) fn validate_manifest(
             "the file entries are not in path order or repeat a path",
         ));
     }
-    let databases = if is_v2 && object_get(entries, "databases").is_some() {
-        validate_databases(object_get(entries, "databases").unwrap(), path, &seen)?
+    let databases = if (is_v2 || is_v3) && object_get(entries, "databases").is_some() {
+        validate_databases(
+            object_get(entries, "databases").unwrap(),
+            path,
+            &seen,
+            is_v3,
+        )?
     } else {
         Vec::new()
     };
-    let directories = if is_v2 && object_get(entries, "directories").is_some() {
+    let directories = if (is_v2 || is_v3) && object_get(entries, "directories").is_some() {
         validate_directories(
             object_get(entries, "directories").unwrap(),
             path,
@@ -697,8 +768,25 @@ pub(crate) fn validate_manifest(
             ))
         }
     };
+    let lease_epoch = match object_get(entries, "lease_epoch") {
+        None => None,
+        Some(StrictValue::Int(number)) => Some(*number),
+        Some(_) => return Err(corrupt(path, "the lease epoch is not an integer")),
+    };
+    let note = match object_get(entries, "note") {
+        None => None,
+        Some(StrictValue::Str(text)) => {
+            if text.chars().count() > 512 {
+                return Err(corrupt(path, "the note is longer than 512 characters"));
+            }
+            Some(text.clone())
+        }
+        Some(_) => return Err(corrupt(path, "the note is not text")),
+    };
     Ok(Manifest {
-        format: if is_v2 {
+        format: if is_v3 {
+            FORMAT_V3.to_string()
+        } else if is_v2 {
             FORMAT_V2.to_string()
         } else {
             FORMAT_NAME.to_string()
@@ -711,6 +799,8 @@ pub(crate) fn validate_manifest(
         files,
         databases,
         directories,
+        lease_epoch,
+        note,
         forked_from,
     })
 }

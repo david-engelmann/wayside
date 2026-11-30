@@ -33,6 +33,7 @@ pub mod store;
 
 pub const FORMAT_NAME: &str = "wayside-checkpoint/1";
 pub const FORMAT_V2: &str = "wayside-checkpoint/2";
+pub const FORMAT_V3: &str = "wayside-checkpoint/3";
 /// The largest summed size of the members of one declared
 /// database bundle, in bytes (WS-14). Capture reads its bundle
 /// twice under the store lock, so an unbounded bundle would be
@@ -44,6 +45,8 @@ const CHECKPOINTS_NAME: &str = "checkpoints";
 const MANIFEST_NAME: &str = "manifest.json";
 const FILES_NAME: &str = "files";
 const MEMORY_NAME: &str = "memory.bin";
+const BLOBS_NAME: &str = "blobs";
+const IGNORE_FILE_NAME: &str = ".waysideignore";
 const ENV_FILE_NAME: &str = "wayside.env";
 const MEMORY_FILE_NAME: &str = "wayside.memory";
 const RESERVED_TOP_LEVEL: [&str; 2] = [ENV_FILE_NAME, MEMORY_FILE_NAME];

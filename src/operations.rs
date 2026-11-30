@@ -400,6 +400,7 @@ fn checkpoint_inner(
                         path: member_rel.clone(),
                         sha256: hash.clone(),
                         size: data.len() as i128,
+                        executable: false,
                     })
                     .collect(),
             }

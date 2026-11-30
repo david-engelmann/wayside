@@ -1,7 +1,7 @@
 //! The renderer, a manifest written out in its recorded byte form.
 
 use crate::model::{DatabaseEntry, Manifest};
-use crate::{FORMAT_NAME, FORMAT_V2};
+use crate::{FORMAT_NAME, FORMAT_V2, FORMAT_V3};
 use std::collections::BTreeMap;
 
 /// Escape a string the way Python's json module escapes it with
@@ -67,8 +67,10 @@ fn render_env_object(env: &BTreeMap<String, String>, level: usize, out: &mut Str
 
 /// Render one recorded entries array, the files of a manifest
 /// or the members of one database, whose entries all carry a
-/// path, a hash, and a size in that key order (WS-A17).
-fn render_entries_array(entries: &[(&str, &str, i128)], level: usize, out: &mut String) {
+/// path, a hash, and a size in that key order (WS-A17), with
+/// the conditional executable field of WS-32 standing first
+/// in its sorted place when the entry carries the bit.
+fn render_entries_array(entries: &[(&str, &str, i128, bool)], level: usize, out: &mut String) {
     if entries.is_empty() {
         out.push_str("[]");
         return;
@@ -78,6 +80,13 @@ fn render_entries_array(entries: &[(&str, &str, i128)], level: usize, out: &mut 
     for (index, entry) in entries.iter().enumerate() {
         write_indent(out, level + 1);
         out.push_str("{\n");
+        if entry.3 {
+            write_indent(out, level + 2);
+            escape_json_string("executable", out);
+            out.push_str(": ");
+            out.push_str("true");
+            out.push_str(",\n");
+        }
         write_indent(out, level + 2);
         escape_json_string("path", out);
         out.push_str(": ");
@@ -126,7 +135,14 @@ fn render_databases_array(databases: &[DatabaseEntry], level: usize, out: &mut S
             &entry
                 .members
                 .iter()
-                .map(|member| (member.path.as_str(), member.sha256.as_str(), member.size))
+                .map(|member| {
+                    (
+                        member.path.as_str(),
+                        member.sha256.as_str(),
+                        member.size,
+                        member.executable,
+                    )
+                })
                 .collect::<Vec<_>>(),
             level + 2,
             out,
@@ -215,7 +231,11 @@ pub fn render_manifest(manifest: &Manifest) -> String {
     // its list is non empty, so a hand built value renders
     // the content it carries under the format that content
     // names, and no field it carries is dropped.
-    let effective_format = manifest_format(&manifest.databases, &manifest.directories);
+    let effective_format = if manifest.format == FORMAT_V3 {
+        FORMAT_V3
+    } else {
+        manifest_format(&manifest.databases, &manifest.directories)
+    };
     let mut out = String::new();
     out.push_str("{\n");
     let mut fields: Vec<String> = Vec::new();
@@ -244,7 +264,14 @@ pub fn render_manifest(manifest: &Manifest) -> String {
             &manifest
                 .files
                 .iter()
-                .map(|entry| (entry.path.as_str(), entry.sha256.as_str(), entry.size))
+                .map(|entry| {
+                    (
+                        entry.path.as_str(),
+                        entry.sha256.as_str(),
+                        entry.size,
+                        entry.executable,
+                    )
+                })
                 .collect::<Vec<_>>(),
             1,
             field,
@@ -273,6 +300,12 @@ pub fn render_manifest(manifest: &Manifest) -> String {
         escape_json_string(effective_format, field);
     }));
 
+    if let Some(epoch) = manifest.lease_epoch {
+        fields.push(render_field("lease_epoch", |field| {
+            field.push_str(&epoch.to_string());
+        }));
+    }
+
     fields.push(render_field("memory", |field| {
         field.push_str("{\n");
         write_indent(field, 2);
@@ -288,6 +321,12 @@ pub fn render_manifest(manifest: &Manifest) -> String {
         write_indent(field, 1);
         field.push('}');
     }));
+
+    if let Some(note) = &manifest.note {
+        fields.push(render_field("note", |field| {
+            escape_json_string(note, field);
+        }));
+    }
 
     fields.push(render_field("sequence", |field| {
         field.push_str(&manifest.sequence.to_string());

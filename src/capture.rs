@@ -642,10 +642,13 @@ pub(crate) fn new_manifest(
                 path: rel.clone(),
                 sha256: sha256_hex(data),
                 size: data.len() as i128,
+                executable: false,
             })
             .collect(),
         databases,
         directories,
+        lease_epoch: None,
+        note: None,
         forked_from,
     }
 }

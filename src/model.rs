@@ -15,6 +15,7 @@ pub struct FileEntry {
     pub path: String,
     pub sha256: String,
     pub size: i128,
+    pub executable: bool,
 }
 
 /// The lineage a forked checkpoint records.
@@ -31,6 +32,7 @@ pub struct DatabaseMember {
     pub path: String,
     pub sha256: String,
     pub size: i128,
+    pub executable: bool,
 }
 
 /// One recorded database of a wayside-checkpoint/2 manifest:
@@ -59,6 +61,8 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     pub databases: Vec<DatabaseEntry>,
     pub directories: Vec<String>,
+    pub lease_epoch: Option<i128>,
+    pub note: Option<String>,
     pub forked_from: Option<ForkRef>,
 }
 
