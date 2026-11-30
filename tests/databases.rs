@@ -2260,3 +2260,64 @@ fn fixture_database_snapshot() {
     assert_eq!(manifest.format, "wayside-checkpoint/2");
     assert_eq!(show(&store, "alpha", 4).unwrap(), manifest);
 }
+
+// WS-S2, WS-27: a flagged restore places a declared bundle
+// into a populated target, and a damaged member leaves the
+// populated target byte for byte as it was found.
+
+#[test]
+fn flagged_restore_places_a_bundle_member_in_a_populated_target() {
+    let base = temp_dir("overwrite-bundle");
+    let store = base.join("store");
+    let main_bytes: &[u8] = b"synthetic database main bytes";
+    let wal_bytes: &[u8] = b"synthetic wal bytes";
+    let state = make_state(
+        &base.join("state"),
+        &[("data/app.db", main_bytes), ("data/app.db-wal", wal_bytes)],
+    );
+    db_checkpoint(&store, "alpha", &state, &["data/app.db"]).unwrap();
+    let target = make_state(
+        &base.join("target"),
+        &[("data/app.db", b"STALE"), ("extra.txt", b"extra")],
+    );
+    let options = wayside::RestoreOptions {
+        overwrite: true,
+        ..wayside::RestoreOptions::default()
+    };
+    wayside::restore_with_options(&store, "alpha", 1, &target, &options).unwrap();
+    assert_eq!(
+        std::fs::read(target.join("data/app.db")).unwrap(),
+        main_bytes
+    );
+    assert_eq!(
+        std::fs::read(target.join("data/app.db-wal")).unwrap(),
+        wal_bytes
+    );
+    assert!(!target.join("extra.txt").exists());
+}
+
+#[test]
+fn flagged_restore_leaves_a_populated_target_untouched_by_a_damaged_member() {
+    let base = temp_dir("overwrite-bundle-damaged");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("data/app.db", b"synthetic database main bytes")],
+    );
+    db_checkpoint(&store, "alpha", &state, &["data/app.db"]).unwrap();
+    flip_first_byte(&checkpoint_dir(&store, "alpha", 1).join("files/data/app.db"));
+    let target = make_state(
+        &base.join("target"),
+        &[("mine.txt", b"mine"), ("data/app.db", b"standing copy")],
+    );
+    let before = tree_bytes(&target);
+    let options = wayside::RestoreOptions {
+        overwrite: true,
+        ..wayside::RestoreOptions::default()
+    };
+    let error = expect_error(wayside::restore_with_options(
+        &store, "alpha", 1, &target, &options,
+    ));
+    assert!(matches!(error, Error::Corrupt(_)), "{error:?}");
+    assert_eq!(tree_bytes(&target), before);
+}

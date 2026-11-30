@@ -900,3 +900,64 @@ fn directory_above_and_below_recorded_files_draws_the_above_refusal() {
         error.message()
     );
 }
+
+// WS-S2, WS-27: a flagged restore creates the recorded
+// directories inside a populated target, under the same
+// exchange that places the files.
+
+#[test]
+fn flagged_restore_creates_recorded_directories_in_a_populated_target() {
+    let base = temp_dir("overwrite-dirs");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    make_dirs(&state, &["empty/nested", "spare"]);
+    plain_checkpoint(&store, "alpha", &state).unwrap();
+    let target = make_state(&base.join("target"), &[("stale.txt", b"stale")]);
+    let options = wayside::RestoreOptions {
+        overwrite: true,
+        ..wayside::RestoreOptions::default()
+    };
+    wayside::restore_with_options(&store, "alpha", 1, &target, &options).unwrap();
+    let dirs = tree_dirs(&target);
+    assert!(dirs.contains("empty"), "{dirs:?}");
+    assert!(dirs.contains("empty/nested"), "{dirs:?}");
+    assert!(dirs.contains("spare"), "{dirs:?}");
+    assert!(!target.join("stale.txt").exists());
+    assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+}
+
+// WS-S2, WS-26: the resume exception covers exactly the two
+// standing regular files. A directory under a reserved name
+// keeps the WS-1 refusal with the flag standing.
+
+#[test]
+fn resume_refuses_a_directory_under_a_reserved_name() {
+    let base = temp_dir("resume-dir-reserved");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    make_dirs(&state, &["wayside.env"]);
+    let error = expect_error(wayside::checkpoint_with_ingestion(
+        &store,
+        "alpha",
+        &state,
+        None,
+        None,
+        &[],
+        wayside::IngestSources {
+            env_file: None,
+            resume: true,
+        },
+    ));
+    assert!(
+        error
+            .message()
+            .contains("the state directory holds a top level directory named wayside.env"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains("which is a name restore writes"),
+        "{}",
+        error.message()
+    );
+}

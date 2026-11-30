@@ -31,7 +31,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use wayside::{
-    checkpoint, checkpoint_with_reader, fork, list_checkpoints, restore, rewind, show, Error,
+    checkpoint, checkpoint_with_ingestion, checkpoint_with_reader, fork, list_checkpoints, restore,
+    restore_with_options, rewind, rewind_with_options, show, Error, IngestSources, RestoreOptions,
     StateTreeReader,
 };
 mod common;
@@ -2853,6 +2854,46 @@ fn cli_help_prints_the_usage_and_exits_zero() {
         "{stdout}"
     );
     assert!(stdout.contains("--database PATH"), "{stdout}");
+    // WS-S2: the checkpoint help carries the ingestion options
+    // the slice adds, as the mechanical consequence of the new
+    // surface standing in the usage and help text.
+    assert!(stdout.contains("--from-env-file PATH"), "{stdout}");
+    assert!(stdout.contains("--resume"), "{stdout}");
+    let output = Command::new(env!("CARGO_BIN_EXE_wayside"))
+        .args(["restore", "--help"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code().unwrap_or(-1), 0, "{stdout}");
+    assert!(stdout.contains("--env-out PATH"), "{stdout}");
+    assert!(stdout.contains("--memory-out PATH"), "{stdout}");
+}
+
+// WS-S2: restore help carries the overwrite options by name,
+// so a reader of the help alone can find the flagged path and
+// its preserved paths without reading the contract.
+#[test]
+fn cli_restore_help_carries_the_overwrite_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_wayside"))
+        .args(["restore", "--help"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code().unwrap_or(-1), 0, "{stdout}");
+    assert!(
+        stdout.contains("usage: wayside restore [-h] --target TARGET [--overwrite]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("--overwrite"), "{stdout}");
+    assert!(stdout.contains("--preserve PATH"), "{stdout}");
+    let output = Command::new(env!("CARGO_BIN_EXE_wayside"))
+        .args(["rewind", "--help"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code().unwrap_or(-1), 0, "{stdout}");
+    assert!(stdout.contains("--overwrite"), "{stdout}");
+    assert!(stdout.contains("--preserve PATH"), "{stdout}");
 }
 
 // WS-A45: the double dash ends option parsing. A token after
@@ -4580,4 +4621,1029 @@ fn store_lock_detects_mid_flight_unlink_and_waits_on_replacement_inode() {
         std::fs::symlink_metadata(&lock_path).unwrap().ino(),
         second_ino
     );
+}
+
+// WS-S2, WS-26: env file ingestion. The parser's grammar is
+// pinned rule by rule at the library seat, and the file
+// refusal shapes stand beside the grammar pins.
+
+fn ingest(
+    store: &Path,
+    session: &str,
+    state: &Path,
+    env: Option<&BTreeMap<String, String>>,
+    memory: Option<&[u8]>,
+    sources: IngestSources<'_>,
+) -> wayside::Result<wayside::Manifest> {
+    checkpoint_with_ingestion(store, session, state, env, memory, &[], sources)
+}
+
+#[test]
+fn env_file_pairs_are_recorded_by_checkpoint() {
+    let base = temp_dir("env-file-records");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    std::fs::write(
+        &file,
+        b"# Written by wayside. Env recorded by the checkpoint, restored as a file.\n\
+          # a comment\n\n   \nMODE=from file\nLEVEL=3\n",
+    )
+    .unwrap();
+    let manifest = ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&file),
+            resume: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.env,
+        env_of(&[("LEVEL", "3"), ("MODE", "from file")])
+    );
+}
+
+#[test]
+fn env_file_grammar_takes_the_last_duplicate_and_the_whole_value() {
+    let base = temp_dir("env-file-grammar");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    let bytes = b"\xef\xbb\xbfFIRST=one\r\nSECOND=two=2\nFIRST=last\nTHIRD=trailing space \nFOURTH=plain\nFIFTH=value\r";
+    std::fs::write(&file, bytes).unwrap();
+    let manifest = ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&file),
+            resume: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.env,
+        env_of(&[
+            ("FIFTH", "value"),
+            ("FIRST", "last"),
+            ("FOURTH", "plain"),
+            ("SECOND", "two=2"),
+            ("THIRD", "trailing space "),
+        ])
+    );
+}
+
+#[test]
+fn env_file_line_without_an_equals_sign_refuses_naming_file_and_line() {
+    let base = temp_dir("env-file-no-equals");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    std::fs::write(&file, b"GOOD=1\n# a comment\nNOEQUALS\n").unwrap();
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&file),
+            resume: false,
+        },
+    ));
+    assert!(matches!(error, Error::Wayside(_)), "{error:?}");
+    assert!(
+        error.message().contains(&format!(
+            "the env file at {} carries no equals sign",
+            file.display()
+        )),
+        "{}",
+        error.message()
+    );
+    assert!(error.message().contains("on line 3"), "{}", error.message());
+}
+
+#[test]
+fn env_file_refuses_a_missing_file_and_a_directory() {
+    let base = temp_dir("env-file-shapes");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let missing = base.join("missing.env");
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&missing),
+            resume: false,
+        },
+    ));
+    assert!(
+        error.message().contains("is not a regular file"),
+        "{}",
+        error.message()
+    );
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&state),
+            resume: false,
+        },
+    ));
+    assert!(
+        error.message().contains("is not a regular file"),
+        "{}",
+        error.message()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn env_file_refuses_a_symbolic_link() {
+    let base = temp_dir("env-file-link");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let real = base.join("real.env");
+    std::fs::write(&real, b"A=1\n").unwrap();
+    let link = base.join("link.env");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&link),
+            resume: false,
+        },
+    ));
+    assert!(
+        error.message().contains("is a symbolic link"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn env_file_pairs_pass_the_standing_validation() {
+    let base = temp_dir("env-file-validation");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    std::fs::write(&file, b"export KEY=value\n").unwrap();
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&file),
+            resume: false,
+        },
+    ));
+    assert!(
+        error.message().contains("invalid env, the env key"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains("is not a sound env name"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn env_file_refuses_non_utf8_content() {
+    let base = temp_dir("env-file-nonutf8");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    std::fs::write(&file, b"A=\xff\n").unwrap();
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&file),
+            resume: false,
+        },
+    ));
+    assert!(
+        error.message().contains("is not valid UTF-8 text"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn env_file_inside_the_state_directory_is_ingested_and_recorded() {
+    let base = temp_dir("env-file-inside");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("a.txt", b"a"), ("pairs.env", b"MODE=inside\n")],
+    );
+    let inside = state.join("pairs.env");
+    let manifest = ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        Some(b""),
+        IngestSources {
+            env_file: Some(&inside),
+            resume: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.env, env_of(&[("MODE", "inside")]));
+    let paths: Vec<&str> = manifest
+        .files
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(paths, ["a.txt", "pairs.env"]);
+}
+
+// WS-S2, WS-26: resume. The round trip is the slice's reason
+// to stand: a restored tree checkpoints again with no hand
+// deletion, and the second manifest reproduces the first at
+// the env and memory seats exactly.
+
+#[test]
+fn resume_round_trip_reproduces_env_and_memory() {
+    let base = temp_dir("resume-round-trip");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("a.txt", b"alpha"), ("sub/b.txt", b"nested")],
+    );
+    let env = env_of(&[("KEEP", "first"), ("MODE", "one")]);
+    let first = checkpoint(&store, "alpha", &state, Some(&env), b"memory one").unwrap();
+    let restored = base.join("restored");
+    restore(&store, "alpha", 1, &restored).unwrap();
+    let second = ingest(
+        &store,
+        "beta",
+        &restored,
+        None,
+        None,
+        IngestSources {
+            env_file: None,
+            resume: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(second.env, first.env);
+    assert_eq!(second.memory, first.memory);
+    let first_paths: Vec<&str> = first
+        .files
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    let second_paths: Vec<&str> = second
+        .files
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(second_paths, first_paths);
+}
+
+#[test]
+fn resume_with_only_a_standing_env_file_reads_that_seat() {
+    let base = temp_dir("resume-env-only");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("a.txt", b"a"), ("wayside.env", b"MODE=standing\n")],
+    );
+    let manifest = ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        None,
+        IngestSources {
+            env_file: None,
+            resume: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.env, env_of(&[("MODE", "standing")]));
+    assert_eq!(manifest.memory.sha256, EMPTY_SHA256);
+    assert!(manifest.files.iter().all(|entry| entry.path == "a.txt"));
+}
+
+#[test]
+fn resume_with_only_a_standing_memory_file_reads_that_seat() {
+    let base = temp_dir("resume-memory-only");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("a.txt", b"a"), ("wayside.memory", b"standing memory")],
+    );
+    let manifest = ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        None,
+        IngestSources {
+            env_file: None,
+            resume: true,
+        },
+    )
+    .unwrap();
+    assert!(manifest.env.is_empty());
+    assert_eq!(manifest.memory.size, 15);
+    assert_eq!(manifest.memory.sha256, sha256_hex(b"standing memory"));
+    assert!(manifest.files.iter().all(|entry| entry.path == "a.txt"));
+}
+
+#[test]
+fn resume_refuses_a_case_variant_of_a_reserved_name() {
+    let base = temp_dir("resume-case-variant");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("a.txt", b"a"), ("Wayside.env", b"MODE=x\n")],
+    );
+    let error = expect_error(ingest(
+        &store,
+        "alpha",
+        &state,
+        None,
+        None,
+        IngestSources {
+            env_file: None,
+            resume: true,
+        },
+    ));
+    assert!(matches!(error, Error::Wayside(_)), "{error:?}");
+    assert!(
+        error
+            .message()
+            .contains("the state directory holds a top level file named Wayside.env"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains("which is a name restore writes"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn composition_precedence_holds_at_each_seat() {
+    let base = temp_dir("resume-precedence");
+    let store = base.join("store");
+    // Explicit pairs win over a named env file, key by key.
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    std::fs::write(&file, b"A=file\nB=file\n").unwrap();
+    let explicit = env_of(&[("B", "explicit")]);
+    let manifest = ingest(
+        &store,
+        "alpha",
+        &state,
+        Some(&explicit),
+        Some(b""),
+        IngestSources {
+            env_file: Some(&file),
+            resume: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.env, env_of(&[("A", "file"), ("B", "explicit")]));
+    // A named env file wins over the standing wayside.env,
+    // and the standing memory still resumes at its own seat.
+    let state2 = make_state(
+        &base.join("state2"),
+        &[
+            ("a.txt", b"a"),
+            ("wayside.env", b"A=standing\n"),
+            ("wayside.memory", b"standing memory"),
+        ],
+    );
+    let manifest = ingest(
+        &store,
+        "beta",
+        &state2,
+        None,
+        None,
+        IngestSources {
+            env_file: Some(&file),
+            resume: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.env, env_of(&[("A", "file"), ("B", "file")]));
+    assert_eq!(manifest.memory.sha256, sha256_hex(b"standing memory"));
+    // A named memory document wins over the standing
+    // wayside.memory, and the standing env still resumes.
+    let manifest = ingest(
+        &store,
+        "gamma",
+        &state2,
+        None,
+        Some(b"named memory"),
+        IngestSources {
+            env_file: None,
+            resume: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(manifest.env, env_of(&[("A", "standing")]));
+    assert_eq!(manifest.memory.sha256, sha256_hex(b"named memory"));
+}
+
+#[test]
+fn cli_checkpoint_reads_an_env_file_and_resumes_a_restored_tree() {
+    let base = temp_dir("cli-ingest");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"a")]);
+    let file = base.join("pairs.env");
+    std::fs::write(&file, b"MODE=cli\n").unwrap();
+    let file_arg = file.display().to_string();
+    let state_arg = state.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "checkpoint",
+            "--state",
+            &state_arg,
+            "--from-env-file",
+            &file_arg,
+            "alpha",
+        ],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let shown = run_cli(&store, &["show", "alpha", "1"]);
+    assert_eq!(shown.status, 0, "{}", shown.stderr);
+    assert!(
+        shown.stdout.contains("\"MODE\": \"cli\""),
+        "{}",
+        shown.stdout
+    );
+    let target = base.join("restored");
+    let target_arg = target.display().to_string();
+    let output = run_cli(&store, &["restore", "--target", &target_arg, "alpha", "1"]);
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let output = run_cli(
+        &store,
+        &["checkpoint", "--state", &target_arg, "--resume", "beta"],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    let shown = run_cli(&store, &["show", "beta", "1"]);
+    assert!(
+        shown.stdout.contains("\"MODE\": \"cli\""),
+        "{}",
+        shown.stdout
+    );
+}
+
+// WS-S2, WS-26: the out options, pinned at the command line
+// seat where the arguments live.
+
+#[test]
+fn cli_out_options_write_the_generated_files_outside_the_tree() {
+    let base = temp_dir("cli-outs");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    let env = env_of(&[("MODE", "one")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory one").unwrap();
+    let control = base.join("control");
+    restore(&store, "alpha", 1, &control).unwrap();
+    let target = base.join("target");
+    let target_arg = target.display().to_string();
+    let env_out = base.join("env.out");
+    let env_out_arg = env_out.display().to_string();
+    let memory_out = base.join("memory.out");
+    let memory_out_arg = memory_out.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &env_out_arg,
+            "--memory-out",
+            &memory_out_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert!(!target.join("wayside.env").exists());
+    assert!(!target.join("wayside.memory").exists());
+    assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+    assert_eq!(
+        std::fs::read(&env_out).unwrap(),
+        std::fs::read(control.join("wayside.env")).unwrap()
+    );
+    assert_eq!(std::fs::read(&memory_out).unwrap(), b"memory one");
+}
+
+#[test]
+fn cli_out_options_refuse_the_named_shapes() {
+    let base = temp_dir("cli-outs-refused");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let store_arg = store.display().to_string();
+    // An out path that is a directory.
+    let target = base.join("t-dir");
+    let target_arg = target.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &store_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("is a directory"),
+        "{}",
+        output.stderr
+    );
+    // The two out paths naming one file.
+    let one = base.join("one.out");
+    let one_arg = one.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &one_arg,
+            "--memory-out",
+            &one_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("name one file for both"),
+        "{}",
+        output.stderr
+    );
+    // An out path whose parent does not stand.
+    let orphan = base.join("no-parent").join("env.out");
+    let orphan_arg = orphan.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &orphan_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("has no standing parent directory"),
+        "{}",
+        output.stderr
+    );
+    // An out path inside the target, with the target standing.
+    std::fs::create_dir_all(&target).unwrap();
+    let inside = target.join("env.out");
+    let inside_arg = inside.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &inside_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("stands inside the restore target"),
+        "{}",
+        output.stderr
+    );
+    assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+    // An out path inside the store.
+    let in_store = store.join("env.out");
+    let in_store_arg = in_store.display().to_string();
+    let target2 = base.join("t-store");
+    let target2_arg = target2.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target2_arg,
+            "--env-out",
+            &in_store_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("stands inside the store"),
+        "{}",
+        output.stderr
+    );
+    assert!(!target2.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_out_option_refuses_a_symbolic_link() {
+    let base = temp_dir("cli-out-link");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let real = base.join("real.out");
+    std::fs::write(&real, b"standing").unwrap();
+    let link = base.join("link.out");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let target = base.join("target");
+    let target_arg = target.display().to_string();
+    let link_arg = link.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &link_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(
+        output.stderr.contains("is a symbolic link"),
+        "{}",
+        output.stderr
+    );
+    assert_eq!(std::fs::read(&real).unwrap(), b"standing");
+}
+
+#[test]
+fn out_files_do_not_stand_after_a_failed_restore() {
+    let base = temp_dir("outs-failed-restore");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"original bytes")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let payload = checkpoint_dir(&store, "alpha", 1)
+        .join("files")
+        .join("a.txt");
+    let mut damaged = std::fs::read(&payload).unwrap();
+    damaged[0] ^= 0xff;
+    std::fs::write(&payload, &damaged).unwrap();
+    let target = base.join("target");
+    let target_arg = target.display().to_string();
+    let env_out = base.join("env.out");
+    let env_out_arg = env_out.display().to_string();
+    let memory_out = base.join("memory.out");
+    let memory_out_arg = memory_out.display().to_string();
+    let output = run_cli(
+        &store,
+        &[
+            "restore",
+            "--target",
+            &target_arg,
+            "--env-out",
+            &env_out_arg,
+            "--memory-out",
+            &memory_out_arg,
+            "alpha",
+            "1",
+        ],
+    );
+    assert_eq!(output.status, 2, "{}", output.stderr);
+    assert!(!env_out.exists());
+    assert!(!memory_out.exists());
+    assert!(!target.exists());
+}
+
+// WS-S2, WS-27: the overwrite protocol. The whole tree is
+// compared byte for byte through tree_bytes, and the residue
+// discipline is read off the target's parent directory.
+
+fn overwrite() -> RestoreOptions {
+    RestoreOptions {
+        overwrite: true,
+        ..RestoreOptions::default()
+    }
+}
+
+fn staging_siblings(parent: &Path) -> Vec<String> {
+    std::fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".wayside-stage-") || name.starts_with(".wayside-backup-"))
+        .collect()
+}
+
+#[test]
+fn overwrite_replaces_a_populated_target_wholly() {
+    let base = temp_dir("overwrite-wholly");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("a.txt", b"alpha"), ("sub/b.txt", b"nested")],
+    );
+    let env = env_of(&[("MODE", "one")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory one").unwrap();
+    let control = base.join("control");
+    restore(&store, "alpha", 1, &control).unwrap();
+    let target = make_state(
+        &base.join("target"),
+        &[
+            ("a.txt", b"STALE"),
+            ("extra.txt", b"extra"),
+            ("junk/deep.txt", b"junk"),
+            ("sub/b.txt", b"old nested"),
+        ],
+    );
+    restore_with_options(&store, "alpha", 1, &target, &overwrite()).unwrap();
+    assert_eq!(tree_bytes(&target), tree_bytes(&control));
+    assert!(staging_siblings(&base).is_empty());
+}
+
+#[test]
+fn overwrite_preserves_a_file_and_a_subtree_byte_for_byte() {
+    let base = temp_dir("overwrite-preserve");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[
+            ("a.txt", b"alpha"),
+            ("keep.txt", b"checkpoint keep"),
+            ("sub/other.txt", b"other"),
+            ("vendor/lib.bin", b"checkpoint lib"),
+        ],
+    );
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let target = make_state(
+        &base.join("target"),
+        &[
+            ("a.txt", b"STALE"),
+            ("keep.txt", b"target keep"),
+            ("sub/keep.txt", b"target nested keep"),
+            ("sub/other.txt", b"old other"),
+            ("vendor/lib.bin", b"target lib"),
+            ("vendor/extra.bin", b"target extra"),
+        ],
+    );
+    let options = RestoreOptions {
+        overwrite: true,
+        preserve: vec![
+            "keep.txt".to_string(),
+            "sub/keep.txt".to_string(),
+            "vendor".to_string(),
+        ],
+        ..RestoreOptions::default()
+    };
+    restore_with_options(&store, "alpha", 1, &target, &options).unwrap();
+    assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"alpha");
+    assert_eq!(
+        std::fs::read(target.join("keep.txt")).unwrap(),
+        b"target keep"
+    );
+    assert_eq!(
+        std::fs::read(target.join("sub/keep.txt")).unwrap(),
+        b"target nested keep"
+    );
+    assert_eq!(
+        std::fs::read(target.join("sub/other.txt")).unwrap(),
+        b"other"
+    );
+    assert_eq!(
+        std::fs::read(target.join("vendor/lib.bin")).unwrap(),
+        b"target lib"
+    );
+    assert_eq!(
+        std::fs::read(target.join("vendor/extra.bin")).unwrap(),
+        b"target extra"
+    );
+    assert!(staging_siblings(&base).is_empty());
+}
+
+#[test]
+fn overwrite_with_a_preserved_path_standing_in_neither_tree_is_a_no_op() {
+    let base = temp_dir("overwrite-preserve-ghost");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let control = base.join("control");
+    restore(&store, "alpha", 1, &control).unwrap();
+    let target = make_state(&base.join("target"), &[("stale.txt", b"stale")]);
+    let options = RestoreOptions {
+        overwrite: true,
+        preserve: vec!["ghost.txt".to_string()],
+        ..RestoreOptions::default()
+    };
+    restore_with_options(&store, "alpha", 1, &target, &options).unwrap();
+    assert_eq!(tree_bytes(&target), tree_bytes(&control));
+}
+
+#[test]
+fn overwrite_refuses_an_unsafe_preserved_path() {
+    let base = temp_dir("overwrite-preserve-unsafe");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let target = make_state(&base.join("target"), &[("mine.txt", b"mine")]);
+    let before = tree_bytes(&target);
+    for bad in ["../escape", "/absolute", "a:b"] {
+        let options = RestoreOptions {
+            overwrite: true,
+            preserve: vec![bad.to_string()],
+            ..RestoreOptions::default()
+        };
+        let error = expect_error(restore_with_options(&store, "alpha", 1, &target, &options));
+        assert!(matches!(error, Error::Wayside(_)), "{error:?}");
+        assert!(
+            error.message().contains("is not a safe relative path"),
+            "{}",
+            error.message()
+        );
+    }
+    assert_eq!(tree_bytes(&target), before);
+}
+
+#[test]
+fn overwrite_leaves_a_populated_target_untouched_by_a_damaged_payload() {
+    let base = temp_dir("overwrite-damaged");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"original bytes")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let payload = checkpoint_dir(&store, "alpha", 1)
+        .join("files")
+        .join("a.txt");
+    let mut damaged = std::fs::read(&payload).unwrap();
+    damaged[0] ^= 0xff;
+    std::fs::write(&payload, &damaged).unwrap();
+    let target = make_state(
+        &base.join("target"),
+        &[("mine.txt", b"mine"), ("deep/keep.txt", b"keep")],
+    );
+    let before = tree_bytes(&target);
+    let error = expect_error(restore_with_options(
+        &store,
+        "alpha",
+        1,
+        &target,
+        &overwrite(),
+    ));
+    assert!(matches!(error, Error::Corrupt(_)), "{error:?}");
+    assert_eq!(tree_bytes(&target), before);
+    assert!(staging_siblings(&base).is_empty());
+}
+
+#[test]
+fn overwrite_refuses_a_file_at_the_target_path() {
+    let base = temp_dir("overwrite-file-target");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let target = base.join("target");
+    std::fs::write(&target, b"a file, not a directory").unwrap();
+    let error = expect_error(restore_with_options(
+        &store,
+        "alpha",
+        1,
+        &target,
+        &overwrite(),
+    ));
+    assert!(matches!(error, Error::Target(_)), "{error:?}");
+    assert!(
+        error.message().contains("exists and is not a directory"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"a file, not a directory");
+}
+
+#[test]
+fn overwrite_exchanges_entries_whose_type_changes() {
+    let base = temp_dir("overwrite-type-change");
+    let store = base.join("store");
+    let state = make_state(
+        &base.join("state"),
+        &[("thing", b"now a file"), ("dir/sub.txt", b"nested")],
+    );
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let target = base.join("target");
+    std::fs::create_dir_all(target.join("thing")).unwrap();
+    std::fs::write(target.join("thing/inner.txt"), b"was a directory").unwrap();
+    std::fs::write(target.join("dir"), b"was a file").unwrap();
+    restore_with_options(&store, "alpha", 1, &target, &overwrite()).unwrap();
+    assert!(target.join("thing").is_file());
+    assert_eq!(std::fs::read(target.join("thing")).unwrap(), b"now a file");
+    assert!(target.join("dir").is_dir());
+    assert_eq!(
+        std::fs::read(target.join("dir/sub.txt")).unwrap(),
+        b"nested"
+    );
+    assert!(staging_siblings(&base).is_empty());
+}
+
+#[test]
+fn overwrite_ignores_a_foreign_staging_sibling() {
+    let base = temp_dir("overwrite-foreign-stage");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let foreign = base.join(".wayside-stage-foreign");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("marker.txt"), b"not ours").unwrap();
+    let target = make_state(&base.join("target"), &[("stale.txt", b"stale")]);
+    restore_with_options(&store, "alpha", 1, &target, &overwrite()).unwrap();
+    assert_eq!(
+        std::fs::read(foreign.join("marker.txt")).unwrap(),
+        b"not ours"
+    );
+    assert_eq!(staging_siblings(&base), [".wayside-stage-foreign"]);
+}
+
+#[test]
+fn rewind_with_options_overwrites_to_an_earlier_checkpoint() {
+    let base = temp_dir("rewind-overwrite");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"first")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    std::fs::write(state.join("a.txt"), b"second").unwrap();
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let target = make_state(
+        &base.join("target"),
+        &[("a.txt", b"second"), ("extra.txt", b"extra")],
+    );
+    rewind_with_options(&store, "alpha", 1, &target, &overwrite()).unwrap();
+    assert_eq!(std::fs::read(target.join("a.txt")).unwrap(), b"first");
+    assert!(!target.join("extra.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_target_root_refuses_on_both_paths() {
+    let base = temp_dir("link-root");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("a.txt", b"alpha")]);
+    checkpoint(&store, "alpha", &state, None, b"").unwrap();
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    for options in [RestoreOptions::default(), overwrite()] {
+        let error = expect_error(restore_with_options(&store, "alpha", 1, &link, &options));
+        assert!(matches!(error, Error::Target(_)), "{error:?}");
+        assert!(
+            error.message().contains("is a symbolic link"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error
+                .message()
+                .contains("restore never writes through a link at the target root"),
+            "{}",
+            error.message()
+        );
+    }
+    assert!(std::fs::read_dir(&real).unwrap().next().is_none());
 }
