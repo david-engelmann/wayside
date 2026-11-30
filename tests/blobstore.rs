@@ -568,10 +568,13 @@ fn member_altered_during_its_copy_refuses_with_no_blob() {
     assert_eq!(blob_count(&store), blobs_before);
     assert!(!blob_path(&store, &sha256_hex(b"standing member bytes")).exists());
     assert!(!blob_path(&store, &sha256_hex(b"altered member bytes")).exists());
-    // The refusal lands before the session is created, so
-    // no sequence stands for it at all.
-    let error = expect_error(list_checkpoints(&store, "alpha"));
-    assert!(matches!(error, Error::NotFound(_)), "{error}");
+    // No sequence stands for the refused checkpoint. The
+    // bracket's refusal lands inside the write, after the
+    // session's checkpoints directory is created, as every
+    // refusal inside a write does, so the session lists
+    // empty rather than not standing at all.
+    let infos = list_checkpoints(&store, "alpha").unwrap();
+    assert!(infos.is_empty());
 }
 
 // WS-30: a member that vanishes while its copy runs refuses
@@ -1134,4 +1137,45 @@ fn cli_checkpoint_v3_options_round_trip() {
     // The manifest the CLI wrote stands at the path the
     // library reads.
     assert!(manifest_path(&store, "alpha", 1).is_file());
+}
+
+// WS-30: the bracket's readings are the only readings of a
+// member on the /3 path. The staged reader serves altered
+// bytes from the member's fourth read onward, a read only a
+// whole-buffer proof running beside the bracket would ever
+// make, the proof's two readings pushing the bracket's copy
+// to fourth. The capture succeeds and records the standing
+// bytes, so no fourth read happened: Pass 1, the copy, and
+// Pass 2 are the member's three readings, and they are the
+// proof's two readings of WS-30.
+#[test]
+fn bracket_readings_are_the_only_member_readings() {
+    let base = temp_dir("bracket-only-readings");
+    let store = base.join("store");
+    let seed = make_state(&base.join("seed"), &[("seed.txt", b"seed")]);
+    checkpoint_v3(&store, "init", &seed, b"");
+    let state = make_state(
+        &base.join("state"),
+        &[("data/app.db", b"standing member bytes")],
+    );
+    let reader = StateTreeReader::altering_bytes_on_fourth_read(
+        &state.join("data/app.db"),
+        b"altered member bytes".to_vec(),
+    );
+    let manifest = checkpoint_with_databases_and_reader(
+        &store,
+        "alpha",
+        &state,
+        None,
+        b"",
+        &declare(&["data/app.db"]),
+        &reader,
+    )
+    .unwrap();
+    assert_eq!(
+        manifest.databases[0].members[0].sha256,
+        sha256_hex(b"standing member bytes")
+    );
+    assert!(blob_path(&store, &sha256_hex(b"standing member bytes")).exists());
+    assert!(!blob_path(&store, &sha256_hex(b"altered member bytes")).exists());
 }
