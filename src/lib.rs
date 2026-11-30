@@ -19,6 +19,7 @@
 //! mechanisms the port amendment in CONTRACT.md names the
 //! difference.
 
+pub mod blobs;
 pub mod capture;
 pub mod envfile;
 pub mod errors;

@@ -1,7 +1,8 @@
 //! The store, its paths, its lock, and the reading of recorded checkpoints.
 
+use crate::blobs::{blob_standing, hash_stream, manifest_is_v3};
 use crate::capture::join_rel;
-use crate::errors::{Error, Result, VerifiedPayloads};
+use crate::errors::{Error, Result, VerifiedBlobPaths, VerifiedPayloads};
 use crate::helpers::{hex_lowercase, path_is_link_or_reparse, sha256_hex};
 use crate::manifest::{corrupt, validate_manifest};
 use crate::model::Manifest;
@@ -477,6 +478,281 @@ fn read_recorded(
     Ok(data)
 }
 
+/// Read one blob of a wayside-checkpoint/3 checkpoint and
+/// check it against its recorded hash and size, in the
+/// refusal family of read_recorded with the same subject
+/// phrases, so a missing or damaged blob refuses exactly as
+/// a missing or damaged payload refuses (WS-35).
+fn read_blob_recorded(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    subject: &str,
+    sha256: &str,
+    size: i128,
+) -> Result<Vec<u8>> {
+    let path = match blob_standing(root, sha256) {
+        Some(path) => path,
+        None => {
+            return Err(corrupt_checkpoint(
+                session,
+                sequence,
+                &format!("{subject} is missing or is not a regular file"),
+            ))
+        }
+    };
+    let data = fs::read(&path).map_err(|exc| {
+        corrupt_checkpoint(
+            session,
+            sequence,
+            &format!("{subject} cannot be read, {exc}"),
+        )
+    })?;
+    if data.len() as i128 != size || sha256_hex(&data) != sha256 {
+        return Err(corrupt_checkpoint(
+            session,
+            sequence,
+            &format!("{subject} does not match its recorded hash and size"),
+        ));
+    }
+    Ok(data)
+}
+
+/// Check one blob against its recorded hash and size by
+/// streaming it, holding none of its bytes (WS-35).
+fn verify_blob_stream(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    subject: &str,
+    sha256: &str,
+    size: i128,
+) -> Result<()> {
+    let path = match blob_standing(root, sha256) {
+        Some(path) => path,
+        None => {
+            return Err(corrupt_checkpoint(
+                session,
+                sequence,
+                &format!("{subject} is missing or is not a regular file"),
+            ))
+        }
+    };
+    let mut file = fs::File::open(&path).map_err(|exc| {
+        corrupt_checkpoint(
+            session,
+            sequence,
+            &format!("{subject} cannot be read, {exc}"),
+        )
+    })?;
+    let (actual_sha, actual_size) = hash_stream(&mut file).map_err(|exc| {
+        corrupt_checkpoint(
+            session,
+            sequence,
+            &format!("{subject} cannot be read, {exc}"),
+        )
+    })?;
+    if actual_size as i128 != size || actual_sha != sha256 {
+        return Err(corrupt_checkpoint(
+            session,
+            sequence,
+            &format!("{subject} does not match its recorded hash and size"),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify one blob by streaming it once and hand back its
+/// path: the verified reader of WS-35 that restore and
+/// rewind and fork of a /3 checkpoint read through.
+fn verify_blob_path(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    subject: &str,
+    sha256: &str,
+    size: i128,
+) -> Result<PathBuf> {
+    verify_blob_stream(root, session, sequence, subject, sha256, size)?;
+    Ok(blob_standing(root, sha256).expect("a verified blob stands"))
+}
+
+/// Read every payload of a wayside-checkpoint/3 checkpoint
+/// from its blobs and check each against the manifest, in
+/// read_verified's order: the recorded files, then every
+/// database member, then the memory document.
+fn read_verified_v3(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    manifest: &Manifest,
+) -> Result<VerifiedPayloads> {
+    let mut entries = Vec::new();
+    for entry in &manifest.files {
+        let data = read_blob_recorded(
+            root,
+            session,
+            sequence,
+            &format!("the payload for {}", entry.path),
+            &entry.sha256,
+            entry.size,
+        )?;
+        entries.push((entry.path.clone(), data));
+    }
+    for database in &manifest.databases {
+        for member in &database.members {
+            let data = read_blob_recorded(
+                root,
+                session,
+                sequence,
+                &format!("the payload for {}", member.path),
+                &member.sha256,
+                member.size,
+            )?;
+            entries.push((member.path.clone(), data));
+        }
+    }
+    let memory = read_blob_recorded(
+        root,
+        session,
+        sequence,
+        "the memory document",
+        &manifest.memory.sha256,
+        manifest.memory.size,
+    )?;
+    Ok((entries, memory))
+}
+
+/// Verify every blob of a wayside-checkpoint/3 checkpoint by
+/// streaming it, in verify_payloads' order and refusal
+/// family, recomputing each bundle digest from the member
+/// bytes read from blobs when strict stands (WS-35).
+fn verify_payloads_v3(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    manifest: &Manifest,
+    strict: bool,
+) -> Result<()> {
+    for entry in &manifest.files {
+        verify_blob_stream(
+            root,
+            session,
+            sequence,
+            &format!("the payload for {}", entry.path),
+            &entry.sha256,
+            entry.size,
+        )?;
+    }
+    for database in &manifest.databases {
+        let mut bundle_hasher = strict.then(Sha256::new);
+        for member in &database.members {
+            if bundle_hasher.is_some() {
+                let data = read_blob_recorded(
+                    root,
+                    session,
+                    sequence,
+                    &format!("the payload for {}", member.path),
+                    &member.sha256,
+                    member.size,
+                )?;
+                if let Some(hasher) = bundle_hasher.as_mut() {
+                    hasher.update(&data);
+                }
+            } else {
+                verify_blob_stream(
+                    root,
+                    session,
+                    sequence,
+                    &format!("the payload for {}", member.path),
+                    &member.sha256,
+                    member.size,
+                )?;
+            }
+        }
+        if let Some(hasher) = bundle_hasher {
+            let actual = hex_lowercase(&hasher.finalize());
+            if actual != database.bundle_sha256 {
+                return Err(corrupt_checkpoint(
+                    session,
+                    sequence,
+                    &format!(
+                        "the bundle digest for {} does not match its recorded members",
+                        database.path
+                    ),
+                ));
+            }
+        }
+    }
+    verify_blob_stream(
+        root,
+        session,
+        sequence,
+        "the memory document",
+        &manifest.memory.sha256,
+        manifest.memory.size,
+    )?;
+    Ok(())
+}
+
+/// Verify every blob of a wayside-checkpoint/3 checkpoint by
+/// streaming each once, and return the blob paths the
+/// materializer places from, in manifest order (WS-35).
+pub(crate) fn read_verified_paths(
+    root: &Path,
+    session: &str,
+    sequence: i64,
+    manifest: &Manifest,
+) -> Result<VerifiedBlobPaths> {
+    #[cfg(windows)]
+    for directory in &manifest.directories {
+        if crate::manifest::path_has_windows_hazard(directory) {
+            return Err(corrupt_checkpoint(
+                session,
+                sequence,
+                &format!(
+                    "the recorded directory {} is not a valid Windows path",
+                    crate::helpers::py_repr(directory)
+                ),
+            ));
+        }
+    }
+    let mut entries = Vec::new();
+    for entry in &manifest.files {
+        let path = verify_blob_path(
+            root,
+            session,
+            sequence,
+            &format!("the payload for {}", entry.path),
+            &entry.sha256,
+            entry.size,
+        )?;
+        entries.push((entry.path.clone(), path, entry.executable));
+    }
+    for database in &manifest.databases {
+        for member in &database.members {
+            let path = verify_blob_path(
+                root,
+                session,
+                sequence,
+                &format!("the payload for {}", member.path),
+                &member.sha256,
+                member.size,
+            )?;
+            entries.push((member.path.clone(), path, member.executable));
+        }
+    }
+    let memory = verify_blob_path(
+        root,
+        session,
+        sequence,
+        "the memory document",
+        &manifest.memory.sha256,
+        manifest.memory.size,
+    )?;
+    Ok((entries, memory))
+}
+
 /// Read one payload of a checkpoint from its files area and
 /// check it against its recorded hash and size.
 fn read_payload(
@@ -533,6 +809,9 @@ pub(crate) fn read_verified(
                 ),
             ));
         }
+    }
+    if manifest_is_v3(manifest) {
+        return read_verified_v3(root, session, sequence, manifest);
     }
     let ck = checkpoint_dir(root, session, sequence);
     let mut entries = Vec::new();
@@ -597,6 +876,9 @@ pub(crate) fn verify_payloads(
                 ),
             ));
         }
+    }
+    if manifest_is_v3(manifest) {
+        return verify_payloads_v3(root, session, sequence, manifest, strict);
     }
     let ck = checkpoint_dir(root, session, sequence);
     for entry in &manifest.files {

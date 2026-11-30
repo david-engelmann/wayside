@@ -61,6 +61,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// in manifest order, together with the memory document bytes.
 pub(crate) type VerifiedPayloads = (Vec<(String, Vec<u8>)>, Vec<u8>);
 
+/// The verified blob paths of one wayside-checkpoint/3
+/// checkpoint (WS-35): the recorded files and every database
+/// member as relative path, blob path, and executable flag
+/// triples in manifest order, together with the memory
+/// document's blob path.
+pub(crate) type VerifiedBlobPaths = (Vec<(String, PathBuf, bool)>, PathBuf);
+
 /// One captured database bundle: the declared path together
 /// with its member readings as relative path and bytes pairs
 /// in bundle order, and the first reading's member hashes,
