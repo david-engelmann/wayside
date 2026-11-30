@@ -215,3 +215,19 @@ pub fn run_cli(store: &Path, args: &[&str]) -> CliOutput {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
+
+#[cfg(unix)]
+pub fn non_utf8_filename_unsupported(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EILSEQ)
+        || (cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EPERM))
+}
+
+#[cfg(unix)]
+pub fn closed_pipe_stdio() -> std::process::Stdio {
+    use std::os::unix::io::FromRawFd;
+
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    assert_eq!(unsafe { libc::close(fds[0]) }, 0);
+    unsafe { std::process::Stdio::from_raw_fd(fds[1]) }
+}
