@@ -387,3 +387,109 @@ def test_the_forked_manifest_dictionary_stands_in_the_formats_field_order(
         / "manifest.json"
     ).read_text()
     assert json.dumps(forked, indent=2) + "\n" == stored
+
+
+def test_the_v3_store_through_the_binding(tmp_path):
+    import hashlib
+    import json
+    import os
+    import stat
+
+    # A wayside-checkpoint/3 store built by hand. The
+    # manifest names blob addresses and the payloads stand
+    # in the blob store at the fan-out paths the addresses
+    # name, finished read-only, and the binding reads,
+    # verifies, and restores the checkpoint through its
+    # standing signatures.
+    script_bytes = b"#!/bin/sh\necho wayside\n"
+    plain_bytes = b"plain binding bytes"
+    memory_bytes = b"memory three"
+
+    def place_blob(store_root, payload):
+        digest = hashlib.sha256(payload).hexdigest()
+        blob = store_root / "blobs" / digest[:2] / digest[2:]
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(payload)
+        os.chmod(blob, 0o444)
+        return digest
+
+    store = tmp_path / "store"
+    script_sha = place_blob(store, script_bytes)
+    plain_sha = place_blob(store, plain_bytes)
+    memory_sha = place_blob(store, memory_bytes)
+    manifest = {
+        "created_at": "2026-11-30T00:00:00+00:00",
+        "databases": [],
+        "directories": [],
+        "env": {},
+        "files": [
+            {
+                "executable": True,
+                "path": "run.sh",
+                "sha256": script_sha,
+                "size": len(script_bytes),
+            },
+            {"path": "plain.txt", "sha256": plain_sha, "size": len(plain_bytes)},
+        ],
+        "format": "wayside-checkpoint/3",
+        "lease_epoch": 7,
+        "memory": {"sha256": memory_sha, "size": len(memory_bytes)},
+        "note": "built by hand for the binding",
+        "sequence": 1,
+        "session": "alpha",
+    }
+    checkpoint_dir = store / "sessions" / "alpha" / "checkpoints" / "000001"
+    checkpoint_dir.mkdir(parents=True)
+    (checkpoint_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    store_text = str(store)
+    shown = wayside.show(store_text, "alpha", 1)
+    assert shown["format"] == "wayside-checkpoint/3"
+    assert shown["note"] == "built by hand for the binding"
+    assert shown["lease_epoch"] == 7
+    assert list(shown.keys()) == [
+        "created_at",
+        "databases",
+        "directories",
+        "env",
+        "files",
+        "forked_from",
+        "format",
+        "lease_epoch",
+        "memory",
+        "note",
+        "sequence",
+        "session",
+    ]
+    entries = files_by_path(shown)
+    assert entries["run.sh"]["executable"] is True
+    assert list(entries["run.sh"].keys()) == ["executable", "path", "sha256", "size"]
+    assert "executable" not in entries["plain.txt"]
+
+    verified = wayside.verify(store_text, "alpha", 1)
+    assert verified == shown
+
+    target = tmp_path / "restored"
+    wayside.restore(store_text, "alpha", 1, str(target))
+    assert (target / "run.sh").read_bytes() == script_bytes
+    assert (target / "plain.txt").read_bytes() == plain_bytes
+    assert (target / "wayside.memory").read_bytes() == memory_bytes
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(target / "run.sh").st_mode) == 0o755
+        assert stat.S_IMODE(os.stat(target / "plain.txt").st_mode) == 0o644
+
+    # The store stands initialized, so a checkpoint through
+    # the standing signature writes /3 with no new surface.
+    state = tmp_path / "state"
+    write_state(state, "first plan")
+    followup = wayside.checkpoint(store_text, "beta", str(state))
+    assert followup["format"] == "wayside-checkpoint/3"
+    assert "note" not in followup
+    assert "lease_epoch" not in followup
+    blob = (
+        store
+        / "blobs"
+        / followup["files"][0]["sha256"][:2]
+        / followup["files"][0]["sha256"][2:]
+    )
+    assert blob.is_file()
