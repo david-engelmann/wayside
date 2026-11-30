@@ -495,6 +495,7 @@ fn refuse_unrecordable_entry(path: &Path, rel: &str, is_link: bool, noun: &str) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_state_dir(
     state: &Path,
     dir: &Path,

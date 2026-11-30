@@ -651,10 +651,9 @@ fn capture_bundle_v3(
                 ));
             }
             bundle_hasher.update(chunk);
-            writer.write_chunk(chunk).map_err(|exc| {
-                write_failed.set(true);
-                exc
-            })
+            writer
+                .write_chunk(chunk)
+                .inspect_err(|_| write_failed.set(true))
         });
         match stream_result {
             Ok(_) => {}
