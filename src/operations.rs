@@ -663,12 +663,29 @@ fn capture_bundle_v3(
         }
         writers.push((member_rel.clone(), writer));
     }
-    for (member_rel, first_sha, first_size) in &first {
+    // Pass 2: the standing set and its sizes must stand
+    // exactly as Pass 1 found them, a sidecar appearing or
+    // vanishing between the passes refusing the bundle as a
+    // change during capture, as the member list comparison
+    // of readings_agree refuses it on the standing path.
+    let mut second_shape: Vec<(String, u64)> = Vec::new();
+    for member_rel in &names {
         let member_path = join_rel(state_dir, member_rel);
         match reader.member_len(&member_path) {
-            Ok(Some(len)) if len == *first_size => {}
-            _ => return Err(changed_during_capture(declared_rel)),
+            Ok(Some(len)) => second_shape.push((member_rel.clone(), len)),
+            Ok(None) => {}
+            Err(_) => return Err(changed_during_capture(declared_rel)),
         }
+    }
+    let first_shape: Vec<(String, u64)> = first
+        .iter()
+        .map(|(rel, _, size)| (rel.clone(), *size))
+        .collect();
+    if second_shape != first_shape {
+        return Err(changed_during_capture(declared_rel));
+    }
+    for (member_rel, first_sha, first_size) in &first {
+        let member_path = join_rel(state_dir, member_rel);
         let mut file =
             fs::File::open(&member_path).map_err(|_| changed_during_capture(declared_rel))?;
         let (sha, size) =
