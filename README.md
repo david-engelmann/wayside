@@ -247,6 +247,17 @@ wayside --store store rewind --target rewound demo 1
 rewound session demo to checkpoint 1 at rewound
 ```
 
+### Overwrite a working tree and resume from a restore
+
+Restore and rewind write into a target that does not exist or stands empty, and a populated target refuses. Naming --overwrite writes into a populated target instead, in two phases. The whole restored tree is staged beside the target and every staged payload is verified against its record there, and only then are entries exchanged one by one, by a kernel-atomic swap where the platform offers one and by a backup rollback where it does not. A target entry the checkpoint does not record is removed once every exchange has succeeded, so the target ends holding exactly the restored tree. A path named with --preserve, repeatably, is never touched, and the standing copy at a preserved path wins over the recorded one, which is how a live .git directory or a furnished .env.switchyard file survives a restore into an active worktree.
+
+The recorded env pairs and the memory document land in the restored tree as wayside.env and wayside.memory, and --env-out and --memory-out write them to named paths instead, leaving the tree without either file. A restored tree can be checkpointed again as it stands. Checkpoint with --resume reads the standing wayside.env as env pairs and the standing wayside.memory as the memory document, and checkpoint with --from-env-file reads pairs from a named env file, one pair per line with comment lines and blank lines aside. Pairs declared with --env win over pairs from a file, key by key.
+
+```
+wayside --store store restore --target work --overwrite --preserve .git demo 1
+wayside --store store checkpoint --state work --resume demo
+```
+
 ### The Python binding
 
 The binding wraps the same library for Python callers. It exposes the same eight operations as the command line, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root.

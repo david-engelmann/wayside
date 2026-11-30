@@ -20,7 +20,9 @@
 //! difference.
 
 pub mod capture;
+pub mod envfile;
 pub mod errors;
+pub mod exchange;
 pub mod helpers;
 pub mod manifest;
 pub mod model;
@@ -68,7 +70,8 @@ pub use model::{
 };
 pub use operations::{
     checkpoint, checkpoint_with_databases, checkpoint_with_databases_and_reader,
-    checkpoint_with_reader, compare_checkpoints, fork, list_checkpoints, restore, rewind, show,
-    verify_checkpoint, verify_checkpoint_strict,
+    checkpoint_with_ingestion, checkpoint_with_reader, compare_checkpoints, fork, list_checkpoints,
+    restore, restore_with_options, rewind, rewind_with_options, show, verify_checkpoint,
+    verify_checkpoint_strict, IngestSources, RestoreOptions,
 };
 pub use render::render_manifest;

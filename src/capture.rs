@@ -9,7 +9,10 @@ use crate::store::{
     checkpoints_dir, now_isoformat, sequence_name, session_dir, sessions_dir, sync_dir,
     write_and_sync,
 };
-use crate::{is_reserved_top_level, BUNDLE_BOUND, FILES_NAME, MANIFEST_NAME, MEMORY_NAME};
+use crate::{
+    is_reserved_top_level, BUNDLE_BOUND, ENV_FILE_NAME, FILES_NAME, MANIFEST_NAME,
+    MEMORY_FILE_NAME, MEMORY_NAME,
+};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -294,10 +297,14 @@ impl Default for StateTreeReader {
 /// that cannot be listed fails the read, naming that
 /// directory, instead of publishing a partial tree as if it
 /// were complete.
-pub(crate) fn read_state_tree(state: &Path, reader: &StateTreeReader) -> Result<WalkedTree> {
+pub(crate) fn read_state_tree(
+    state: &Path,
+    reader: &StateTreeReader,
+    resume: bool,
+) -> Result<WalkedTree> {
     let mut entries = Vec::new();
     let mut dirs = Vec::new();
-    read_state_dir(state, state, reader, &mut entries, &mut dirs)?;
+    read_state_dir(state, state, reader, resume, &mut entries, &mut dirs)?;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.sort();
     Ok((entries, dirs))
@@ -348,6 +355,7 @@ fn read_state_dir(
     state: &Path,
     dir: &Path,
     reader: &StateTreeReader,
+    resume: bool,
     entries: &mut Vec<(String, Vec<u8>)>,
     dirs_out: &mut Vec<String>,
 ) -> Result<()> {
@@ -424,10 +432,26 @@ fn read_state_dir(
         let rel = rel_of(path);
         refuse_unrecordable_entry(path, &rel, *is_link, "directory")?;
         dirs_out.push(rel);
-        read_state_dir(state, path, reader, entries, dirs_out)?;
+        read_state_dir(state, path, reader, resume, entries, dirs_out)?;
     }
     for (path, is_link, is_regular) in &files {
         let rel = rel_of(path);
+        // The resume exception of WS-26: a top level regular
+        // file standing at exactly one of the two generated
+        // names, in its standing case and not a link, is
+        // ingested by the caller as the tree's env file or
+        // memory document, so the walk neither refuses it nor
+        // records it as a payload. Every other shape at those
+        // names, a directory or a link or a case variant,
+        // keeps the refusal below.
+        if resume
+            && !rel.contains('/')
+            && (rel == ENV_FILE_NAME || rel == MEMORY_FILE_NAME)
+            && !is_link
+            && *is_regular
+        {
+            continue;
+        }
         refuse_unrecordable_entry(path, &rel, *is_link, "file")?;
         if !is_regular {
             return Err(Error::wayside(format!(
