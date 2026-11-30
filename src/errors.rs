@@ -78,8 +78,21 @@ pub(crate) type CapturedBundle = (String, Vec<(String, Vec<u8>)>, Vec<String>);
 /// The directory listing the state tree walk reads through.
 pub(crate) type Lister = dyn Fn(&Path) -> io::Result<Vec<PathBuf>> + Send + Sync;
 
-/// One walked state tree: the file readings as relative path
-/// and bytes pairs in sorted order, together with the
-/// directories standing in the tree as relative paths in
-/// sorted order.
-pub(crate) type WalkedTree = (Vec<(String, Vec<u8>)>, Vec<String>);
+/// One walked file of a state tree: its recorded path, the
+/// bytes the walk read where the capture retains them, the
+/// standing size the walk probed, and whether an execute
+/// permission bit stands on the file (WS-32). A v3 capture
+/// does not retain the bytes, streaming them into their
+/// blobs instead (WS-30), so the probed size stands beside
+/// the bytes for the bound judgements the walked list feeds.
+pub(crate) struct WalkedFile {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub size: u64,
+    pub executable: bool,
+}
+
+/// One walked state tree: the file readings in sorted order,
+/// together with the directories standing in the tree as
+/// relative paths in sorted order.
+pub(crate) type WalkedTree = (Vec<WalkedFile>, Vec<String>);

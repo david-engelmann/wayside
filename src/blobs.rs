@@ -105,17 +105,14 @@ pub(crate) struct BlobWriter {
     temp_path: PathBuf,
     file: fs::File,
     hasher: Sha256,
-    extra: Option<Sha256>,
     count: u64,
     finished: bool,
 }
 
 impl BlobWriter {
     /// Open a staging writer inside the store's blobs
-    /// directory. With track_extra standing, every chunk also
-    /// feeds a second hasher, the bundle digest seat the
-    /// capture bracket of WS-30 reads back.
-    pub(crate) fn new(root: &Path, track_extra: bool) -> io::Result<BlobWriter> {
+    /// directory.
+    pub(crate) fn new(root: &Path) -> io::Result<BlobWriter> {
         let dir = ensure_blobs_dir(root)?;
         let temp_path = dir.join(format!(".tmp-{}", crate::capture::temporary_hex()));
         let file = fs::File::create(&temp_path)?;
@@ -123,30 +120,18 @@ impl BlobWriter {
             temp_path,
             file,
             hasher: Sha256::new(),
-            extra: track_extra.then(Sha256::new),
             count: 0,
             finished: false,
         })
     }
 
     /// Write one chunk of the payload into the staging,
-    /// feeding the hashers as it passes.
+    /// feeding the hasher as it passes.
     pub(crate) fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.file.write_all(bytes)?;
         self.hasher.update(bytes);
-        if let Some(extra) = self.extra.as_mut() {
-            extra.update(bytes);
-        }
         self.count += bytes.len() as u64;
         Ok(())
-    }
-
-    /// The digest of the second hasher, when this writer
-    /// tracks one.
-    pub(crate) fn extra_digest(&self) -> Option<String> {
-        self.extra
-            .as_ref()
-            .map(|hasher| hex_lowercase(&hasher.clone().finalize()))
     }
 
     /// The hash and size the stream has computed so far.

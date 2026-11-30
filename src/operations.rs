@@ -1,12 +1,16 @@
 //! The operations, checkpoint and restore and rewind and fork and the readers.
 
+use crate::blobs::{
+    copy_file_plain, hash_stream, manifest_is_v3, materialize_blob, store_is_v3_initialized,
+    BlobWriter, STREAM_CHUNK,
+};
 use crate::capture::{
-    bound_error, bundle_names, changed_during_capture, join_rel, new_manifest, publish,
-    read_bundle_pass, read_state_tree, readings_agree, temporary_hex, validate_declarations,
-    write_entries, StateTreeReader,
+    bound_error, bundle_names, changed_during_capture, join_rel, new_manifest, new_manifest_v3,
+    publish, publish_v3, read_bundle_pass, read_ignore_rules, read_state_tree, readings_agree,
+    temporary_hex, validate_declarations, write_entries, StateTreeReader,
 };
 use crate::envfile::read_env_file;
-use crate::errors::{CapturedBundle, Error, Result};
+use crate::errors::{CapturedBundle, Error, Result, WalkedFile};
 use crate::exchange::exchange_entries;
 use crate::helpers::{
     hex_lowercase, path_is_link_or_reparse, py_repr, sha256_hex, validate_env, validate_sequence,
@@ -15,19 +19,20 @@ use crate::helpers::{
 use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
-    DatabaseStanding, ForkRef, Manifest,
+    DatabaseStanding, FileEntry, ForkRef, Manifest, MemoryEntry,
 };
 use crate::store::{
     check_session_links, create_checkpoints_dir, load_manifest, locked, no_checkpoint,
     now_isoformat, published_directory_sequences, published_sequences, read_verified,
-    require_session, verify_payloads,
+    read_verified_paths, require_session, verify_payloads,
 };
-use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, MEMORY_FILE_NAME};
+use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, FORMAT_V3, MEMORY_FILE_NAME};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// The ingestion sources of WS-26: one env file a caller
@@ -43,6 +48,63 @@ pub struct IngestSources<'a> {
     /// Whether standing generated files in the state
     /// directory are ingested instead of refused.
     pub resume: bool,
+}
+
+/// The v3 options of WS-29 to WS-34: the v3 request, the
+/// ignore paths of WS-33, and the note and lease epoch of
+/// WS-34. The default carries none of them, which is the
+/// standing checkpoint exactly, and every standing wrapper
+/// passes the default, so a caller that names no option
+/// writes byte for byte what the landed checkpoint writes
+/// on a store that does not stand initialized.
+#[derive(Clone, Default)]
+pub struct CheckpointOptions {
+    /// Whether this call requests a wayside-checkpoint/3
+    /// checkpoint whether or not the store stands
+    /// initialized (WS-29).
+    pub v3: bool,
+    /// The ignore paths named for this capture, composing
+    /// by union with the state directory's .waysideignore
+    /// (WS-33).
+    pub ignore: Vec<String>,
+    /// The checkpoint note to record, at most 512
+    /// characters (WS-34). Naming one is a v3 request.
+    pub note: Option<String>,
+    /// The dibs lease epoch to record opaquely (WS-34).
+    /// Naming one is a v3 request.
+    pub lease_epoch: Option<i128>,
+}
+
+/// Record a new checkpoint under the v3 options of WS-29
+/// to WS-34, with the ingestion sources of WS-26 and any
+/// declared database bundles riding the same call. On a
+/// store that stands initialized, or where an option
+/// requests v3, the checkpoint is written as
+/// wayside-checkpoint/3 with its payloads in the blob
+/// store; anywhere else it is written byte for byte as the
+/// standing checkpoint writes.
+#[allow(clippy::too_many_arguments)]
+pub fn checkpoint_with_options(
+    store: &Path,
+    session: &str,
+    state_dir: &Path,
+    env: Option<&BTreeMap<String, String>>,
+    memory: Option<&[u8]>,
+    databases: &[String],
+    sources: IngestSources<'_>,
+    options: CheckpointOptions,
+) -> Result<Manifest> {
+    checkpoint_inner(
+        store,
+        session,
+        state_dir,
+        env,
+        memory,
+        databases,
+        &StateTreeReader::new(),
+        sources,
+        options,
+    )
 }
 
 /// Record a new checkpoint of the session from the state
@@ -87,6 +149,7 @@ pub fn checkpoint_with_reader(
         &[],
         reader,
         IngestSources::default(),
+        CheckpointOptions::default(),
     )
 }
 
@@ -116,6 +179,7 @@ pub fn checkpoint_with_ingestion(
         databases,
         &StateTreeReader::new(),
         sources,
+        CheckpointOptions::default(),
     )
 }
 
@@ -144,6 +208,7 @@ pub fn checkpoint_with_databases(
         databases,
         &StateTreeReader::new(),
         IngestSources::default(),
+        CheckpointOptions::default(),
     )
 }
 
@@ -167,6 +232,7 @@ pub fn checkpoint_with_databases_and_reader(
         databases,
         reader,
         IngestSources::default(),
+        CheckpointOptions::default(),
     )
 }
 
@@ -180,8 +246,23 @@ fn checkpoint_inner(
     declared: &[String],
     reader: &StateTreeReader,
     sources: IngestSources<'_>,
+    options: CheckpointOptions,
 ) -> Result<Manifest> {
     validate_session_id(session)?;
+    // The note bound of WS-34, judged before any byte is
+    // copied: a note past 512 characters refuses the
+    // checkpoint outright, naming the bound.
+    if let Some(note) = &options.note {
+        if note.chars().count() > 512 {
+            return Err(Error::wayside(
+                "the checkpoint note is longer than 512 characters,                  and a note names at most 512 characters"
+                    .to_string(),
+            ));
+        }
+    }
+    // Naming a note or a lease epoch is a v3 request for the
+    // call (WS-34), as the v3 option itself is (WS-29).
+    let v3_requested = options.v3 || options.note.is_some() || options.lease_epoch.is_some();
     // The ingestion of WS-26, before the walk and before the
     // lock, so a file refusal consumes no sequence exactly as
     // every capture refusal stands. A named env file is read
@@ -234,14 +315,31 @@ fn checkpoint_inner(
             state_dir.display()
         )));
     }
-    let (mut walked, walked_directories) = read_state_tree(state_dir, reader, sources.resume)?;
+    // The ignore rules of WS-33, read before the walk: the
+    // paths the caller named and the state directory's own
+    // .waysideignore, composing by union.
+    let ignore_rules = read_ignore_rules(state_dir, &options.ignore)?;
+    // A v3 capture retains no walked bytes, streaming every
+    // payload into its blob instead (WS-30). The retention
+    // follows the same standing the write below follows, the
+    // request in the call or the store's initialization, and
+    // initialization is never undone, so a capture that
+    // retains nothing is always written as /3.
+    let retain_bytes = !(v3_requested || store_is_v3_initialized(store));
+    let (mut walked, walked_directories) = read_state_tree(
+        state_dir,
+        reader,
+        sources.resume,
+        &ignore_rules,
+        retain_bytes,
+    )?;
     // Standing and bound validation against the walked list:
     // each declared path must name a regular file the walk
     // read, and the standing members of each bundle must sum
     // within the bound, all before the lock is taken.
-    let mut walked_index: BTreeMap<&str, &[u8]> = BTreeMap::new();
-    for (seen, data) in &walked {
-        walked_index.entry(seen.as_str()).or_insert(data.as_slice());
+    let mut walked_index: BTreeMap<&str, &WalkedFile> = BTreeMap::new();
+    for file in &walked {
+        walked_index.entry(file.path.as_str()).or_insert(file);
     }
     let mut member_paths: BTreeSet<String> = BTreeSet::new();
     let mut shm_paths: BTreeSet<String> = BTreeSet::new();
@@ -254,8 +352,8 @@ fn checkpoint_inner(
         }
         let mut total: u128 = 0;
         for name in bundle_names(rel) {
-            if let Some(data) = walked_index.get(name.as_str()) {
-                total += data.len() as u128;
+            if let Some(file) = walked_index.get(name.as_str()) {
+                total += file.size as u128;
                 member_paths.insert(name);
             }
         }
@@ -267,7 +365,8 @@ fn checkpoint_inner(
         let wal_name = format!("{rel_name}-wal");
         let journal_name = format!("{rel_name}-journal");
         let shm_name = format!("{rel_name}-shm");
-        for (seen, _) in &walked {
+        for file in &walked {
+            let seen = &file.path;
             let (seen_parent, seen_name) = seen.rsplit_once('/').unwrap_or(("", seen.as_str()));
             if seen_parent != rel_parent {
                 continue;
@@ -293,9 +392,9 @@ fn checkpoint_inner(
     // their buffers are released here, before the lock, and a
     // capture's peak no longer holds the walked copy of a
     // bundle beside the two readings of its proof (WS-A4).
-    for (rel, data) in &mut walked {
-        if member_paths.contains(rel) || shm_paths.contains(rel) {
-            *data = Vec::new();
+    for file in &mut walked {
+        if member_paths.contains(&file.path) || shm_paths.contains(&file.path) {
+            file.data = Vec::new();
         }
     }
     let _lock = locked(store)?;
@@ -313,6 +412,63 @@ fn checkpoint_inner(
         }
         bundles.push((rel.clone(), first, first_hashes));
     }
+    create_checkpoints_dir(store, session)?;
+    let sequences = published_sequences(store, session);
+    let directories = published_directory_sequences(store, session);
+    let sequence = match directories.last() {
+        Some(last) => last.checked_add(1).ok_or_else(|| {
+            Error::wayside(format!(
+                "session {session} stands at sequence {last} in the \
+                 store at {}, and no sequence past it can be \
+                 assigned, so the checkpoint is refused",
+                store.display()
+            ))
+        })?,
+        None => {
+            // No checkpoint stands as a directory yet, so the
+            // assignment takes the first slot carrying no counted
+            // entry at all, advancing past any damaged slots that
+            // predate the history of the session (WS-25).
+            let mut candidate = 1;
+            while sequences.contains(&candidate) {
+                candidate += 1;
+            }
+            candidate
+        }
+    };
+    // The v3 write of WS-29: where the call requests v3 or
+    // the store stands initialized, the checkpoint is written
+    // as wayside-checkpoint/3 with its payloads in the blob
+    // store, and the standing write below never runs.
+    if v3_requested || store_is_v3_initialized(store) {
+        return write_checkpoint_v3(
+            store,
+            session,
+            state_dir,
+            reader,
+            &env_map,
+            memory,
+            &walked,
+            &declared,
+            &member_paths,
+            &shm_paths,
+            &walked_directories,
+            sequence,
+            &options,
+        );
+    }
+    if !retain_bytes {
+        // The walk retained nothing because the store stood
+        // initialized when it ran, and the store no longer
+        // stands initialized, so the bytes this write would
+        // publish were never read. Refuse rather than publish
+        // a checkpoint of unread bytes.
+        return Err(Error::wayside(format!(
+            "the store at {} changed shape during capture, \
+             so the checkpoint is refused",
+            store.display()
+        )));
+    }
     // Recording is single: bundle member paths leave the file
     // list and the member bytes ride in the payload set once,
     // and the -shm companion of a declared database is left
@@ -322,7 +478,8 @@ fn checkpoint_inner(
     // the walked bytes.
     let mut payloads: Vec<(String, Vec<u8>)> = walked
         .into_iter()
-        .filter(|(rel, _)| !member_paths.contains(rel) && !shm_paths.contains(rel))
+        .filter(|file| !member_paths.contains(&file.path) && !shm_paths.contains(&file.path))
+        .map(|file| (file.path, file.data))
         .collect();
     // The recorded directories of WS-20: a walked directory is
     // recorded exactly when no recorded payload stands at or
@@ -354,30 +511,6 @@ fn checkpoint_inner(
         })
         .cloned()
         .collect();
-    create_checkpoints_dir(store, session)?;
-    let sequences = published_sequences(store, session);
-    let directories = published_directory_sequences(store, session);
-    let sequence = match directories.last() {
-        Some(last) => last.checked_add(1).ok_or_else(|| {
-            Error::wayside(format!(
-                "session {session} stands at sequence {last} in the \
-                 store at {}, and no sequence past it can be \
-                 assigned, so the checkpoint is refused",
-                store.display()
-            ))
-        })?,
-        None => {
-            // No checkpoint stands as a directory yet, so the
-            // assignment takes the first slot carrying no counted
-            // entry at all, advancing past any damaged slots that
-            // predate the history of the session (WS-25).
-            let mut candidate = 1;
-            while sequences.contains(&candidate) {
-                candidate += 1;
-            }
-            candidate
-        }
-    };
     let databases: Vec<DatabaseEntry> = bundles
         .iter()
         .map(|(rel, members, hashes)| {
@@ -423,6 +556,275 @@ fn checkpoint_inner(
     }
     payloads.sort_by(|a, b| a.0.cmp(&b.0));
     publish(store, session, sequence, &manifest, &payloads, memory)?;
+    Ok(manifest)
+}
+
+/// Wrap one blob store io failure in the write failure
+/// message of the store, the shape publish wraps its own
+/// assembly failures in.
+fn blob_write_error(store: &Path, exc: io::Error) -> Error {
+    Error::wayside(format!(
+        "the checkpoint cannot be written in the store at {}, {exc}",
+        store.display()
+    ))
+}
+
+/// Store one in-memory byte string as a blob (WS-29): the
+/// fork ingest of a /1 or /2 checkpoint's payloads, whose
+/// bytes the verified reader has already checked against
+/// their record, so the address the stream computes is the
+/// recorded one.
+fn store_blob_bytes(store: &Path, bytes: &[u8]) -> Result<()> {
+    let mut writer = BlobWriter::new(store).map_err(|exc| blob_write_error(store, exc))?;
+    writer
+        .write_chunk(bytes)
+        .map_err(|exc| blob_write_error(store, exc))?;
+    writer
+        .finish(store)
+        .map_err(|exc| blob_write_error(store, exc))?;
+    Ok(())
+}
+
+/// Capture one declared bundle under /3 (WS-30): Pass 1
+/// stream-hashes every standing member, the copy streams
+/// each member into its blob staging between the passes
+/// through the reader seam, and Pass 2 stream-hashes every
+/// member again, each reading judged exactly as
+/// read_bundle_pass judges its whole-buffer readings, with
+/// the bundle bound judged on the probed sizes and on the
+/// streamed counts as they pass it. The member writers are
+/// returned unfinished, so a refusal anywhere in the bundle
+/// leaves no blob standing for its bytes, and the bundle
+/// hasher the copy fed is returned beside them.
+fn capture_bundle_v3(
+    store: &Path,
+    state_dir: &Path,
+    declared_rel: &str,
+    reader: &StateTreeReader,
+) -> Result<(Vec<(String, BlobWriter)>, Sha256)> {
+    let names = bundle_names(declared_rel);
+    let mut first: Vec<(String, String, u64)> = Vec::new();
+    let mut total: u128 = 0;
+    for (index, member_rel) in names.iter().enumerate() {
+        let member_path = join_rel(state_dir, member_rel);
+        match reader.member_len(&member_path) {
+            Ok(Some(len)) => {
+                if total + len as u128 > BUNDLE_BOUND as u128 {
+                    return Err(bound_error(declared_rel));
+                }
+            }
+            Ok(None) => {
+                if index == 0 {
+                    return Err(changed_during_capture(declared_rel));
+                }
+                continue;
+            }
+            Err(_) => return Err(changed_during_capture(declared_rel)),
+        }
+        let mut file =
+            fs::File::open(&member_path).map_err(|_| changed_during_capture(declared_rel))?;
+        let (sha, size) =
+            hash_stream(&mut file).map_err(|_| changed_during_capture(declared_rel))?;
+        total += size as u128;
+        if total > BUNDLE_BOUND as u128 {
+            return Err(bound_error(declared_rel));
+        }
+        first.push((member_rel.clone(), sha, size));
+    }
+    let mut bundle_hasher = Sha256::new();
+    let mut writers: Vec<(String, BlobWriter)> = Vec::new();
+    for (member_rel, first_sha, first_size) in &first {
+        let member_path = join_rel(state_dir, member_rel);
+        let mut writer = BlobWriter::new(store).map_err(|exc| blob_write_error(store, exc))?;
+        let write_failed = std::cell::Cell::new(false);
+        let mut copied: u64 = 0;
+        let stream_result = reader.read_chunks(&member_path, &mut |chunk| {
+            copied += chunk.len() as u64;
+            if copied > *first_size {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the member grew during its copy",
+                ));
+            }
+            bundle_hasher.update(chunk);
+            writer.write_chunk(chunk).map_err(|exc| {
+                write_failed.set(true);
+                exc
+            })
+        });
+        match stream_result {
+            Ok(_) => {}
+            Err(exc) if write_failed.get() => return Err(blob_write_error(store, exc)),
+            Err(_) => return Err(changed_during_capture(declared_rel)),
+        }
+        let (copy_sha, copy_size) = writer.digest();
+        if copy_sha != *first_sha || copy_size != *first_size {
+            return Err(changed_during_capture(declared_rel));
+        }
+        writers.push((member_rel.clone(), writer));
+    }
+    for (member_rel, first_sha, first_size) in &first {
+        let member_path = join_rel(state_dir, member_rel);
+        match reader.member_len(&member_path) {
+            Ok(Some(len)) if len == *first_size => {}
+            _ => return Err(changed_during_capture(declared_rel)),
+        }
+        let mut file =
+            fs::File::open(&member_path).map_err(|_| changed_during_capture(declared_rel))?;
+        let (sha, size) =
+            hash_stream(&mut file).map_err(|_| changed_during_capture(declared_rel))?;
+        if sha != *first_sha || size != *first_size {
+            return Err(changed_during_capture(declared_rel));
+        }
+    }
+    Ok((writers, bundle_hasher))
+}
+
+/// Write one checkpoint as wayside-checkpoint/3 (WS-29 to
+/// WS-34), under the store lock with its sequence already
+/// assigned by checkpoint_inner: stream every regular file
+/// into its blob, capture every declared bundle under the
+/// bracket of capture_bundle_v3, store the memory document
+/// as a blob, and publish the manifest alone. The walked
+/// list carries no bytes on this path, so the recorded hash
+/// and size of every payload are the copy stream's own, and
+/// a regular file whose streamed size differs from the size
+/// the walk probed refuses the checkpoint as a change
+/// during capture.
+#[allow(clippy::too_many_arguments)]
+fn write_checkpoint_v3(
+    store: &Path,
+    session: &str,
+    state_dir: &Path,
+    reader: &StateTreeReader,
+    env_map: &BTreeMap<String, String>,
+    memory: &[u8],
+    walked: &[WalkedFile],
+    declared: &[String],
+    member_paths: &BTreeSet<String>,
+    shm_paths: &BTreeSet<String>,
+    walked_directories: &[String],
+    sequence: i64,
+    options: &CheckpointOptions,
+) -> Result<Manifest> {
+    let executable_of = |rel: &str| {
+        walked
+            .iter()
+            .find(|file| file.path == rel)
+            .map(|file| file.executable)
+            .unwrap_or(false)
+    };
+    let mut file_entries: Vec<FileEntry> = Vec::new();
+    for file in walked {
+        if member_paths.contains(&file.path) || shm_paths.contains(&file.path) {
+            continue;
+        }
+        let source = join_rel(state_dir, &file.path);
+        let mut input = fs::File::open(&source).map_err(|exc| {
+            Error::wayside(format!(
+                "the state file at {} cannot be read, {exc}",
+                source.display()
+            ))
+        })?;
+        let mut writer = BlobWriter::new(store).map_err(|exc| blob_write_error(store, exc))?;
+        let mut buffer = [0u8; STREAM_CHUNK];
+        loop {
+            let read = input
+                .read(&mut buffer)
+                .map_err(|exc| blob_write_error(store, exc))?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_chunk(&buffer[..read])
+                .map_err(|exc| blob_write_error(store, exc))?;
+        }
+        let (sha, count, _) = writer
+            .finish(store)
+            .map_err(|exc| blob_write_error(store, exc))?;
+        if count != file.size {
+            return Err(Error::wayside(format!(
+                "the state file at {} changed size during capture, \
+                 so the checkpoint is refused",
+                source.display()
+            )));
+        }
+        file_entries.push(FileEntry {
+            path: file.path.clone(),
+            sha256: sha,
+            size: count as i128,
+            executable: file.executable,
+        });
+    }
+    let mut databases: Vec<DatabaseEntry> = Vec::new();
+    for rel in declared {
+        let (writers, bundle_hasher) = capture_bundle_v3(store, state_dir, rel, reader)?;
+        let mut members: Vec<DatabaseMember> = Vec::new();
+        for (member_rel, writer) in writers {
+            let (sha, count, _) = writer
+                .finish(store)
+                .map_err(|exc| blob_write_error(store, exc))?;
+            members.push(DatabaseMember {
+                path: member_rel.clone(),
+                sha256: sha,
+                size: count as i128,
+                executable: executable_of(&member_rel),
+            });
+        }
+        databases.push(DatabaseEntry {
+            path: rel.clone(),
+            bundle_sha256: hex_lowercase(&bundle_hasher.finalize()),
+            members,
+        });
+    }
+    let mut memory_writer = BlobWriter::new(store).map_err(|exc| blob_write_error(store, exc))?;
+    memory_writer
+        .write_chunk(memory)
+        .map_err(|exc| blob_write_error(store, exc))?;
+    let (memory_sha, memory_count, _) = memory_writer
+        .finish(store)
+        .map_err(|exc| blob_write_error(store, exc))?;
+    // The recorded directories of WS-20, judged on the v3
+    // payload set exactly as the standing write judges them
+    // on its own: a walked directory is recorded exactly
+    // when no recorded payload stands at or below it.
+    let payload_paths: Vec<&str> = walked
+        .iter()
+        .filter(|file| !member_paths.contains(&file.path) && !shm_paths.contains(&file.path))
+        .map(|file| file.path.as_str())
+        .collect();
+    let recorded_directories: Vec<String> = walked_directories
+        .iter()
+        .filter(|directory| {
+            let prefix = format!("{directory}/");
+            let first_payload = payload_paths.partition_point(|rel| *rel < prefix.as_str());
+            let payload_below = payload_paths
+                .get(first_payload)
+                .is_some_and(|rel| rel.starts_with(prefix.as_str()));
+            let member_below = member_paths
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|rel| rel.starts_with(prefix.as_str()));
+            !payload_below && !member_below
+        })
+        .cloned()
+        .collect();
+    let manifest = new_manifest_v3(
+        session,
+        sequence,
+        env_map,
+        file_entries,
+        databases,
+        recorded_directories,
+        MemoryEntry {
+            sha256: memory_sha,
+            size: memory_count as i128,
+        },
+        options.lease_epoch,
+        options.note.clone(),
+        None,
+    );
+    publish_v3(store, session, sequence, &manifest)?;
     Ok(manifest)
 }
 
@@ -642,6 +1044,153 @@ fn write_out_files(options: &RestoreOptions, manifest: &Manifest, memory: &[u8])
     }
     if let Some(out) = &options.memory_out {
         fs::write(out, memory).map_err(|exc| {
+            Error::wayside(format!(
+                "the memory output file at {} cannot be written, {exc}",
+                out.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Materialize verified blob entries under a root (WS-31):
+/// each entry's parent directories are created and its blob
+/// is cloned or copied into place and normalized, in
+/// manifest order.
+fn materialize_entries(root: &Path, entries: &[(String, PathBuf, bool)]) -> io::Result<()> {
+    let mut created_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for (rel, blob, executable) in entries {
+        let dest = join_rel(root, rel);
+        if let Some(parent) = dest.parent() {
+            if created_dirs.insert(parent.to_path_buf()) {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        materialize_blob(blob, &dest, *executable)?;
+    }
+    Ok(())
+}
+
+/// Materialize one wayside-checkpoint/3 checkpoint into a
+/// target directory (WS-31): the target checks of place,
+/// then every entry materialized from its verified blob,
+/// the memory document written from its blob as a plain
+/// write, and the env file written exactly as place writes
+/// it, the two generated files being writes and not
+/// materializations (WS-31).
+fn place_v3(
+    target: &Path,
+    manifest: &Manifest,
+    entries: &[(String, PathBuf, bool)],
+    memory_blob: &Path,
+    options: &RestoreOptions,
+) -> Result<()> {
+    if path_is_link_or_reparse(target) {
+        return Err(Error::Target(format!(
+            "the restore target at {} is a symbolic link, \
+             and restore never writes through a link at the target root",
+            target.display()
+        )));
+    }
+    if target.exists() && !target.is_dir() {
+        return Err(Error::Target(format!(
+            "the restore target at {} exists and is not a directory",
+            target.display()
+        )));
+    }
+    if target.is_dir() {
+        match fs::read_dir(target) {
+            Ok(mut read) => {
+                if read.next().is_some() {
+                    return Err(Error::Target(format!(
+                        "the restore target at {} is not empty, \
+                         and restore never overwrites a non empty directory",
+                        target.display()
+                    )));
+                }
+            }
+            Err(exc) => {
+                return Err(Error::Target(format!(
+                    "the restore target at {} cannot be listed, \
+                     and restore never writes into a directory it \
+                     cannot show is empty, {exc}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    #[cfg(windows)]
+    for rel in manifest_paths(manifest) {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::Target(format!(
+                "the restore target at {} cannot hold the recorded path {} on Windows",
+                target.display(),
+                py_repr(rel)
+            )));
+        }
+    }
+    if let Some((first, second)) = find_case_collision(manifest) {
+        let insensitive = target_is_case_insensitive(target).map_err(|exc| {
+            Error::wayside(format!(
+                "the restore target at {} cannot be written, {exc}",
+                target.display()
+            ))
+        })?;
+        if insensitive {
+            return Err(Error::Target(format!(
+                "the restore target at {} is on a case insensitive filesystem \
+                 and cannot hold both {} and {}",
+                target.display(),
+                py_repr(&first),
+                py_repr(&second)
+            )));
+        }
+    }
+    let placed = (|| -> io::Result<()> {
+        fs::create_dir_all(target)?;
+        materialize_entries(target, entries)?;
+        if options.memory_out.is_none() {
+            copy_file_plain(memory_blob, &target.join(MEMORY_FILE_NAME))?;
+        }
+        if options.env_out.is_none() {
+            fs::write(target.join(ENV_FILE_NAME), env_text(&manifest.env))?;
+        }
+        for directory in &manifest.directories {
+            fs::create_dir_all(join_rel(target, directory))?;
+        }
+        Ok(())
+    })();
+    placed.map_err(|exc| {
+        Error::wayside(format!(
+            "the restore target at {} cannot be written, {exc}",
+            target.display()
+        ))
+    })?;
+    // The out files are written only after the tree stands
+    // placed, as place writes them (WS-26).
+    write_out_files_v3(options, manifest, memory_blob)
+}
+
+/// Write the env text and the memory blob to the out paths
+/// the caller named, for a /3 restore (WS-26, WS-31): the
+/// env text as a plain write, and the memory document
+/// streamed plainly from its blob, neither normalized, the
+/// generated files being writes and not materializations.
+fn write_out_files_v3(
+    options: &RestoreOptions,
+    manifest: &Manifest,
+    memory_blob: &Path,
+) -> Result<()> {
+    if let Some(out) = &options.env_out {
+        fs::write(out, env_text(&manifest.env)).map_err(|exc| {
+            Error::wayside(format!(
+                "the env output file at {} cannot be written, {exc}",
+                out.display()
+            ))
+        })?;
+    }
+    if let Some(out) = &options.memory_out {
+        copy_file_plain(memory_blob, out).map_err(|exc| {
             Error::wayside(format!(
                 "the memory output file at {} cannot be written, {exc}",
                 out.display()
@@ -1343,6 +1892,206 @@ fn overwrite_phases(
     exchange.remove_collected()
 }
 
+/// Write a wayside-checkpoint/3 checkpoint into a populated
+/// target directory under the two phase protocol of WS-27
+/// (WS-31): the target checks and the staging discipline of
+/// place_overwrite, with the staging filled by
+/// materialization from the verified blobs.
+fn place_overwrite_v3(
+    target: &Path,
+    manifest: &Manifest,
+    entries: &[(String, PathBuf, bool)],
+    memory_blob: &Path,
+    options: &RestoreOptions,
+) -> Result<()> {
+    // A linked target root refuses on both paths (WS-28).
+    if path_is_link_or_reparse(target) {
+        return Err(Error::Target(format!(
+            "the restore target at {} is a symbolic link, \
+             and restore never writes through a link at the target root",
+            target.display()
+        )));
+    }
+    if target.exists() && !target.is_dir() {
+        return Err(Error::Target(format!(
+            "the restore target at {} exists and is not a directory",
+            target.display()
+        )));
+    }
+    if target.is_dir() {
+        fs::read_dir(target).map_err(|exc| {
+            Error::Target(format!(
+                "the restore target at {} cannot be listed, \
+                 and an overwrite never writes into a directory it cannot list, {exc}",
+                target.display()
+            ))
+        })?;
+    }
+    #[cfg(windows)]
+    for rel in manifest_paths(manifest) {
+        if crate::manifest::path_has_windows_hazard(rel) {
+            return Err(Error::Target(format!(
+                "the restore target at {} cannot hold the recorded path {} on Windows",
+                target.display(),
+                py_repr(rel)
+            )));
+        }
+    }
+    if let Some((first, second)) = find_case_collision(manifest) {
+        let insensitive = target_is_case_insensitive(target).map_err(|exc| {
+            Error::wayside(format!(
+                "the restore target at {} cannot be written, {exc}",
+                target.display()
+            ))
+        })?;
+        if insensitive {
+            return Err(Error::Target(format!(
+                "the restore target at {} is on a case insensitive filesystem \
+                 and cannot hold both {} and {}",
+                target.display(),
+                py_repr(&first),
+                py_repr(&second)
+            )));
+        }
+    }
+    let parent = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => {
+            return Err(Error::Target(format!(
+                "the restore target at {} has no parent directory \
+                 to stage an overwrite beside",
+                target.display()
+            )))
+        }
+    };
+    // The staging directory stands beside the target under a
+    // name this run creates, so the exchange and every rename
+    // of it stay on the target's filesystem, and a run never
+    // removes a sibling it did not create in that run (WS-27).
+    fs::create_dir_all(&parent).map_err(|exc| {
+        Error::wayside(format!(
+            "the overwrite staging directory beside the restore \
+             target at {} cannot be created, {exc}",
+            target.display()
+        ))
+    })?;
+    let mut staging: Option<PathBuf> = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".wayside-stage-{}", temporary_hex()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                staging = Some(candidate);
+                break;
+            }
+            Err(exc) if exc.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(exc) => {
+                return Err(Error::wayside(format!(
+                    "the overwrite staging directory beside the restore \
+                     target at {} cannot be created, {exc}",
+                    target.display()
+                )))
+            }
+        }
+    }
+    let Some(staging) = staging else {
+        return Err(Error::wayside(format!(
+            "the overwrite staging directory beside the restore \
+             target at {} cannot be created, no name stands free",
+            target.display()
+        )));
+    };
+    let outcome = overwrite_phases_v3(&staging, target, manifest, entries, memory_blob, options);
+    if outcome.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    outcome?;
+    // A completed overwrite removes its own staging directory
+    // whole, with every entry the exchange swapped out of the
+    // target standing in it (WS-27).
+    fs::remove_dir_all(&staging).map_err(|exc| {
+        Error::wayside(format!(
+            "the overwrite staging directory at {} cannot be removed, {exc}",
+            staging.display()
+        ))
+    })?;
+    write_out_files_v3(options, manifest, memory_blob)
+}
+
+/// The two phases of a /3 overwrite once its staging
+/// directory stands: materialize from the verified blobs
+/// and verify in staging, probe the filesystem, then
+/// exchange, exactly as overwrite_phases runs them for the
+/// standing formats (WS-27, WS-31).
+fn overwrite_phases_v3(
+    staging: &Path,
+    target: &Path,
+    manifest: &Manifest,
+    entries: &[(String, PathBuf, bool)],
+    memory_blob: &Path,
+    options: &RestoreOptions,
+) -> Result<()> {
+    let staged = (|| -> io::Result<()> {
+        materialize_entries(staging, entries)?;
+        if options.memory_out.is_none() {
+            copy_file_plain(memory_blob, &staging.join(MEMORY_FILE_NAME))?;
+        }
+        if options.env_out.is_none() {
+            fs::write(staging.join(ENV_FILE_NAME), env_text(&manifest.env))?;
+        }
+        for directory in &manifest.directories {
+            fs::create_dir_all(join_rel(staging, directory))?;
+        }
+        Ok(())
+    })();
+    staged.map_err(|exc| {
+        Error::wayside(format!(
+            "the overwrite staging directory at {} cannot be written, {exc}",
+            staging.display()
+        ))
+    })?;
+    for entry in &manifest.files {
+        check_staged(staging, &entry.path, &entry.sha256, entry.size)?;
+    }
+    for database in &manifest.databases {
+        for member in &database.members {
+            check_staged(staging, &member.path, &member.sha256, member.size)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let staging_dev = fs::metadata(staging).map(|meta| meta.dev());
+        let target_dev = fs::metadata(target).map(|meta| meta.dev());
+        if let (Ok(staging_dev), Ok(target_dev)) = (staging_dev, target_dev) {
+            if staging_dev != target_dev {
+                return Err(Error::Target(format!(
+                    "the overwrite staging directory at {} stands on a \
+                     different filesystem than the restore target at {}, \
+                     so its entries cannot be exchanged",
+                    staging.display(),
+                    target.display()
+                )));
+            }
+        }
+    }
+    if !target.is_dir() {
+        fs::create_dir_all(target).map_err(|exc| {
+            Error::wayside(format!(
+                "the restore target at {} cannot be written, {exc}",
+                target.display()
+            ))
+        })?;
+    }
+    let mut exchange = Exchange {
+        preserve: &options.preserve,
+        removals: Vec::new(),
+        prunes: Vec::new(),
+    };
+    exchange.exchange_level(staging, target, "")?;
+    exchange.remove_collected()
+}
+
 /// Materialize one checkpoint into the target directory.
 /// Every recorded hash is verified before anything is placed,
 /// so a corrupt checkpoint leaves the target exactly as it
@@ -1378,6 +2127,15 @@ pub fn restore_with_options(
                 py_repr(rel)
             )));
         }
+    }
+    if manifest_is_v3(&manifest) {
+        let (entries, memory_blob) = read_verified_paths(store, session, sequence, &manifest)?;
+        if options.overwrite {
+            place_overwrite_v3(target, &manifest, &entries, &memory_blob, options)?;
+        } else {
+            place_v3(target, &manifest, &entries, &memory_blob, options)?;
+        }
+        return Ok(manifest);
     }
     let (entries, memory) = read_verified(store, session, sequence, &manifest)?;
     if options.overwrite {
@@ -1453,7 +2211,22 @@ pub fn fork(
         )));
     }
     create_checkpoints_dir(store, new_session)?;
-    let forked = Manifest {
+    // Fork follows the standing of the store it writes into
+    // (WS-29): where the store stands initialized, or the
+    // source is itself a /3 checkpoint, the fork is written
+    // as /3, and a /1 or /2 source's payloads enter the blob
+    // store under the lock, each already verified against
+    // its record by the read above. A /3 source's payloads
+    // already stand in the store, deduplication being
+    // store-wide, so nothing is copied for one.
+    let write_v3 = store_is_v3_initialized(store) || manifest_is_v3(&manifest);
+    if write_v3 && !manifest_is_v3(&manifest) {
+        for (_, data) in &entries {
+            store_blob_bytes(store, data)?;
+        }
+        store_blob_bytes(store, &memory)?;
+    }
+    let mut forked = Manifest {
         session: new_session.to_string(),
         sequence: 1,
         created_at: now_isoformat(),
@@ -1463,7 +2236,12 @@ pub fn fork(
         }),
         ..manifest
     };
-    publish(store, new_session, 1, &forked, &entries, &memory)?;
+    if write_v3 {
+        forked.format = FORMAT_V3.to_string();
+        publish_v3(store, new_session, 1, &forked)?;
+    } else {
+        publish(store, new_session, 1, &forked, &entries, &memory)?;
+    }
     Ok(forked)
 }
 

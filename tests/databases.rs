@@ -955,6 +955,8 @@ fn hand_built_both_empty_v2_manifest_renders_as_format_1() {
         files: Vec::new(),
         databases: Vec::new(),
         directories: Vec::new(),
+        lease_epoch: None,
+        note: None,
         forked_from: None,
     };
     let rendered = wayside::render_manifest(&build("wayside-checkpoint/2"));
@@ -1006,9 +1008,12 @@ fn hand_built_format_1_manifest_with_a_database_renders_the_field_at_format_2() 
                 path: "data/app.db".to_string(),
                 sha256: EMPTY_SHA256.to_string(),
                 size: 0,
+                executable: false,
             }],
         }],
         directories: Vec::new(),
+        lease_epoch: None,
+        note: None,
         forked_from: None,
     };
     let rendered = wayside::render_manifest(&build("wayside-checkpoint/1"));
@@ -1052,6 +1057,8 @@ fn hand_built_format_1_manifest_with_directories_renders_the_field_at_format_2()
         files: Vec::new(),
         databases: Vec::new(),
         directories: vec!["spool".to_string()],
+        lease_epoch: None,
+        note: None,
         forked_from: None,
     };
     let rendered = wayside::render_manifest(&build("wayside-checkpoint/1"));
@@ -1093,6 +1100,8 @@ fn hand_built_manifest_with_an_unknown_format_renders_by_its_content() {
         files: Vec::new(),
         databases: Vec::new(),
         directories: vec!["spool".to_string()],
+        lease_epoch: None,
+        note: None,
         forked_from: None,
     };
     let rendered = wayside::render_manifest(&build("wayside-checkpoint/9"));
