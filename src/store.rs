@@ -188,6 +188,33 @@ pub(crate) fn locked(root: &Path) -> Result<StoreLock> {
             root.display()
         ))
     };
+    fs::create_dir_all(root).map_err(open_err)?;
+    for _ in 0..16 {
+        if let Some(lock) = lock_attempt(root, &lock_path)? {
+            return Ok(lock);
+        }
+    }
+    Err(open_err(io::Error::other(
+        "wayside.lock changed repeatedly while acquiring the lock",
+    )))
+}
+
+/// One attempt at the store lock in the shape locked retries.
+/// Ok(Some(lock)) when the lock stands held and verified
+/// against the name, Ok(None) when the lock file changed under
+/// the attempt on Unix (it was unlinked or replaced between the
+/// open and the lock, so the descriptor just locked is not the
+/// file at the name) and the caller retries against the name
+/// as it now stands, and Err for every refusal: a link or
+/// reparse point at the lock name, an open or metadata
+/// failure, or a link standing at the name after the lock.
+fn lock_attempt(root: &Path, lock_path: &Path) -> Result<Option<StoreLock>> {
+    let open_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be opened, {exc}",
+            root.display()
+        ))
+    };
     let link_err = || {
         Error::Corrupt(format!(
             "the store is corrupt, the lock file at {} is a symbolic link, \
@@ -195,87 +222,81 @@ pub(crate) fn locked(root: &Path) -> Result<StoreLock> {
             lock_path.display()
         ))
     };
-    fs::create_dir_all(root).map_err(open_err)?;
-    for _ in 0..16 {
-        if path_is_link_or_reparse(&lock_path) {
-            return Err(link_err());
+    if path_is_link_or_reparse(lock_path) {
+        return Err(link_err());
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, omitting FILE_SHARE_DELETE.
+        options.share_mode(0x0000_0001 | 0x0000_0002);
+    }
+    let file = match options.open(lock_path) {
+        Ok(file) => file,
+        Err(err) => {
+            #[cfg(unix)]
+            if is_nofollow_error(&err) || path_is_link_or_reparse(lock_path) {
+                return Err(link_err());
+            }
+            #[cfg(not(unix))]
+            if path_is_link_or_reparse(lock_path) {
+                return Err(link_err());
+            }
+            return Err(open_err(err));
         }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // FILE_SHARE_READ | FILE_SHARE_WRITE, omitting FILE_SHARE_DELETE.
-            options.share_mode(0x0000_0001 | 0x0000_0002);
-        }
-        let file = match options.open(&lock_path) {
-            Ok(file) => file,
+    };
+    file.lock().map_err(open_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = match file.metadata() {
+            Ok(meta) => meta,
             Err(err) => {
-                #[cfg(unix)]
-                if is_nofollow_error(&err) || path_is_link_or_reparse(&lock_path) {
-                    return Err(link_err());
-                }
-                #[cfg(not(unix))]
-                if path_is_link_or_reparse(&lock_path) {
-                    return Err(link_err());
-                }
+                let _ = file.unlock();
                 return Err(open_err(err));
             }
         };
-        file.lock().map_err(open_err)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let held = match file.metadata() {
-                Ok(meta) => meta,
-                Err(err) => {
-                    let _ = file.unlock();
-                    return Err(open_err(err));
-                }
-            };
-            match fs::symlink_metadata(&lock_path) {
-                Ok(current)
-                    if !current.file_type().is_symlink()
-                        && held.dev() == current.dev()
-                        && held.ino() == current.ino() =>
-                {
-                    return Ok(StoreLock { file });
-                }
-                Ok(current) if current.file_type().is_symlink() => {
-                    let _ = file.unlock();
-                    return Err(link_err());
-                }
-                Ok(_) => {
-                    let _ = file.unlock();
-                    continue;
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    let _ = file.unlock();
-                    continue;
-                }
-                Err(err) => {
-                    let _ = file.unlock();
-                    return Err(open_err(err));
-                }
+        match fs::symlink_metadata(lock_path) {
+            Ok(current)
+                if !current.file_type().is_symlink()
+                    && held.dev() == current.dev()
+                    && held.ino() == current.ino() =>
+            {
+                Ok(Some(StoreLock { file }))
             }
-        }
-        #[cfg(not(unix))]
-        {
-            if path_is_link_or_reparse(&lock_path) {
+            Ok(current) if current.file_type().is_symlink() => {
                 let _ = file.unlock();
-                return Err(link_err());
+                Err(link_err())
             }
-            return Ok(StoreLock { file });
+            Ok(_) => {
+                let _ = file.unlock();
+                Ok(None)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let _ = file.unlock();
+                Ok(None)
+            }
+            Err(err) => {
+                let _ = file.unlock();
+                Err(open_err(err))
+            }
         }
     }
-    Err(open_err(io::Error::other(
-        "wayside.lock changed repeatedly while acquiring the lock",
-    )))
+    #[cfg(not(unix))]
+    {
+        if path_is_link_or_reparse(lock_path) {
+            let _ = file.unlock();
+            return Err(link_err());
+        }
+        Ok(Some(StoreLock { file }))
+    }
 }
 
 fn is_sequence_dir_name(name: &str) -> bool {
