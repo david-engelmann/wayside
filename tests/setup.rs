@@ -290,6 +290,17 @@ fn ci_runs_the_binding_smoke_across_the_python_matrix() {
     assert!(block.contains("python-version: [\"3.9\", \"3.13\"]"));
     assert!(block.contains("maturin develop --manifest-path bindings/Cargo.toml"));
     assert!(block.contains("python -m pytest tests/test_binding_smoke.py"));
+
+    let job_head = "  binding-matrix:\n    strategy:";
+    assert!(text.contains(job_head));
+    assert!(!job_commands(&text, "binding-matrix").is_empty());
+    for flag in ["false", "\"false\""] {
+        let disabled = text.replace(
+            job_head,
+            &format!("  binding-matrix:\n    if: {flag}\n    strategy:"),
+        );
+        assert!(job_commands(&disabled, "binding-matrix").is_empty());
+    }
 }
 
 #[test]
