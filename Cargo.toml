@@ -1,12 +1,13 @@
 [workspace]
 members = [".", "bindings"]
-default-members = [".", "bindings"]
+default-members = ["."]
 resolver = "2"
 
 [package]
 name = "wayside"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Checkpointing for agent sessions that snapshots the full working state of files, env, agent memory, and declared database bundles, so any run can resume, fork, or rewind."
 license = "MIT"
 
@@ -26,9 +27,8 @@ path = "src/bin/codepoint_scan.rs"
 serde = "1"
 serde_json = "1"
 sha2 = "0.10"
-fs2 = "0.4"
 getrandom = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
-[dev-dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -5,10 +5,10 @@ use crate::errors::{Error, Result};
 use crate::helpers::{py_repr, validate_env_pairs, validate_session_id};
 use crate::model::{DatabaseEntry, DatabaseMember, FileEntry, ForkRef, Manifest, MemoryEntry};
 use crate::reader::StrictValue;
-use crate::{FORMAT_NAME, FORMAT_V2, RESERVED_TOP_LEVEL};
+use crate::{is_reserved_top_level, FORMAT_NAME, FORMAT_V2};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Component, Path};
 
 pub(crate) fn corrupt(path: &Path, why: &str) -> Error {
     Error::Corrupt(format!("manifest at {} is corrupt, {why}", path.display()))
@@ -47,18 +47,68 @@ fn value_repr(value: &StrictValue) -> String {
 }
 
 /// Whether a relative path is unsafe inside the state
-/// directory (WS-5): empty, absolute, carrying a backslash or
-/// a NUL, or carrying an empty, dot, or dot dot component.
-/// The one statement of the predicate the recorded path check
-/// and the declared path check share (WS-A19).
-pub(crate) fn path_is_unsafe(rel: &str) -> bool {
+/// directory (WS-5 and WS-25): empty, absolute, carrying a
+/// backslash, a colon, or a NUL, or carrying an empty, dot,
+/// dot dot, or non-normal path component. The one statement
+/// of the predicate the recorded path check and the declared
+/// path check share (WS-A19).
+pub fn path_is_unsafe(rel: &str) -> bool {
     rel.is_empty()
         || rel.starts_with('/')
         || rel.contains('\\')
+        || rel.contains(':')
         || rel.contains('\0')
-        || rel
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
+        || rel.split('/').any(|part| {
+            if part.is_empty() || part == "." || part == ".." {
+                return true;
+            }
+            let mut components = Path::new(part).components();
+            !matches!(
+                (components.next(), components.next()),
+                (Some(Component::Normal(_)), None)
+            )
+        })
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Whether a relative path carries a Win32 reserved device
+/// stem or a component ending in a dot or an ASCII space
+/// (WS-25).
+pub fn path_has_windows_hazard(rel: &str) -> bool {
+    rel.split('/').any(|part| {
+        if part.ends_with('.') || part.ends_with(' ') {
+            return true;
+        }
+        let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ');
+        is_windows_reserved_stem(stem)
+    })
 }
 
 fn validate_recorded_path(rel: &StrictValue, path: &Path) -> Result<String> {
@@ -83,7 +133,7 @@ fn validate_recorded_path(rel: &StrictValue, path: &Path) -> Result<String> {
             ),
         ));
     }
-    if RESERVED_TOP_LEVEL.contains(&text.as_str()) {
+    if is_reserved_top_level(&text) {
         return Err(corrupt(
             path,
             &format!(
@@ -94,7 +144,7 @@ fn validate_recorded_path(rel: &StrictValue, path: &Path) -> Result<String> {
         ));
     }
     if let Some((first, _)) = text.split_once('/') {
-        if RESERVED_TOP_LEVEL.contains(&first) {
+        if is_reserved_top_level(first) {
             return Err(corrupt(
                 path,
                 &format!(

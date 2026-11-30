@@ -2,12 +2,12 @@
 
 use crate::capture::join_rel;
 use crate::errors::{Error, Result, VerifiedPayloads};
-use crate::helpers::sha256_hex;
+use crate::helpers::{hex_lowercase, path_is_link_or_reparse, sha256_hex};
 use crate::manifest::{corrupt, validate_manifest};
 use crate::model::Manifest;
 use crate::reader::{duplicate_key_of, StrictValue};
 use crate::{CHECKPOINTS_NAME, FILES_NAME, LOCK_NAME, MANIFEST_NAME, MEMORY_NAME, SESSIONS_NAME};
-use fs2::FileExt;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -28,16 +28,35 @@ pub(crate) fn now_isoformat() -> String {
     }
 }
 
-fn sessions_dir(root: &Path) -> PathBuf {
+pub(crate) fn sessions_dir(root: &Path) -> PathBuf {
     root.join(SESSIONS_NAME)
 }
 
-fn session_dir(root: &Path, session: &str) -> PathBuf {
+pub(crate) fn session_dir(root: &Path, session: &str) -> PathBuf {
     sessions_dir(root).join(session)
 }
 
 pub(crate) fn checkpoints_dir(root: &Path, session: &str) -> PathBuf {
     session_dir(root, session).join(CHECKPOINTS_NAME)
+}
+
+pub(crate) fn write_and_sync(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    io::Write::write_all(&mut file, bytes)?;
+    file.sync_all()
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let handle = fs::File::open(dir)?;
+        handle.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
 }
 
 pub(crate) fn create_checkpoints_dir(root: &Path, session: &str) -> Result<()> {
@@ -59,7 +78,7 @@ fn checkpoint_dir(root: &Path, session: &str, sequence: i64) -> PathBuf {
 }
 
 fn refuse_store_link(path: &Path, what: &str) -> Result<()> {
-    if path.is_symlink() {
+    if path_is_link_or_reparse(path) {
         Err(Error::Corrupt(format!(
             "the store is corrupt, {what} at {} is a symbolic link, \
              and the store holds only real directories and regular files",
@@ -133,45 +152,145 @@ impl Drop for StoreLock {
     }
 }
 
-/// Take the exclusive flock on the store lock file, creating
-/// the store root and the lock file when they do not stand.
+#[cfg(unix)]
+fn is_nofollow_error(err: &io::Error) -> bool {
+    let raw = err.raw_os_error();
+    if raw == Some(libc::ELOOP) {
+        return true;
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    if raw == Some(libc::EFTYPE) {
+        return true;
+    }
+    false
+}
+
+/// Take the exclusive lock on the store lock file using the
+/// standard library lock API, creating the store root and the
+/// lock file when they do not stand (WS-25). On Unix, open
+/// wayside.lock with O_NOFOLLOW and verify that the locked file
+/// descriptor still matches the device and inode standing at
+/// wayside.lock so an unlinked or replaced lock file is retried
+/// rather than held in isolation, and on Windows omit delete
+/// sharing and verify post-lock that no reparse point stands at
+/// wayside.lock.
 pub(crate) fn locked(root: &Path) -> Result<StoreLock> {
-    let opened = (|| -> io::Result<fs::File> {
-        fs::create_dir_all(root)?;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(root.join(LOCK_NAME))?;
-        file.lock_exclusive()?;
-        Ok(file)
-    })();
-    match opened {
-        Ok(file) => Ok(StoreLock { file }),
-        Err(exc) => Err(Error::wayside(format!(
+    let lock_path = root.join(LOCK_NAME);
+    let open_err = |exc: io::Error| {
+        Error::wayside(format!(
             "the store at {} cannot be opened, {exc}",
             root.display()
-        ))),
+        ))
+    };
+    let link_err = || {
+        Error::Corrupt(format!(
+            "the store is corrupt, the lock file at {} is a symbolic link, \
+             and the store holds only real directories and regular files",
+            lock_path.display()
+        ))
+    };
+    fs::create_dir_all(root).map_err(open_err)?;
+    for _ in 0..16 {
+        if path_is_link_or_reparse(&lock_path) {
+            return Err(link_err());
+        }
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE, omitting FILE_SHARE_DELETE.
+            options.share_mode(0x0000_0001 | 0x0000_0002);
+        }
+        let file = match options.open(&lock_path) {
+            Ok(file) => file,
+            Err(err) => {
+                #[cfg(unix)]
+                if is_nofollow_error(&err) || path_is_link_or_reparse(&lock_path) {
+                    return Err(link_err());
+                }
+                #[cfg(not(unix))]
+                if path_is_link_or_reparse(&lock_path) {
+                    return Err(link_err());
+                }
+                return Err(open_err(err));
+            }
+        };
+        file.lock().map_err(open_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = match file.metadata() {
+                Ok(meta) => meta,
+                Err(err) => {
+                    let _ = file.unlock();
+                    return Err(open_err(err));
+                }
+            };
+            match fs::symlink_metadata(&lock_path) {
+                Ok(current)
+                    if !current.file_type().is_symlink()
+                        && held.dev() == current.dev()
+                        && held.ino() == current.ino() =>
+                {
+                    return Ok(StoreLock { file });
+                }
+                Ok(current) if current.file_type().is_symlink() => {
+                    let _ = file.unlock();
+                    return Err(link_err());
+                }
+                Ok(_) => {
+                    let _ = file.unlock();
+                    continue;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    let _ = file.unlock();
+                    continue;
+                }
+                Err(err) => {
+                    let _ = file.unlock();
+                    return Err(open_err(err));
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if path_is_link_or_reparse(&lock_path) {
+                let _ = file.unlock();
+                return Err(link_err());
+            }
+            return Ok(StoreLock { file });
+        }
     }
+    Err(open_err(io::Error::other(
+        "wayside.lock changed repeatedly while acquiring the lock",
+    )))
 }
 
 fn is_sequence_dir_name(name: &str) -> bool {
     name.len() >= 6 && name.chars().all(|c| c.is_ascii_digit())
 }
 
-/// The published sequences of a session, in order. Following
-/// the Python listing, a linked sequence directory counts
-/// toward the listing here (the metadata test follows links),
-/// even though every read of it is refused by the link checks,
-/// and a residue directory under a temporary name never counts.
-/// A digit name counts only when it is the canonical rendering
-/// of its value, the name sequence_name writes, and only when
-/// that value is one a writer assigns, which is any value from
-/// 1 upward, so an alias spelling with extra leading zeros
-/// names no published checkpoint, and neither does the
-/// canonical spelling of zero, and both are passed over like
-/// any other residue (WS-A56).
+/// The published sequences of a session, in order. Entry
+/// inspection uses symlink metadata via entry.file_type()
+/// rather than following Path::is_dir() (WS-25), so a broken
+/// symbolic link or regular file standing at a canonical
+/// positive sequence name counts here and surfaces as store
+/// corruption when read rather than hiding from list. Residue
+/// under a temporary name, alias spellings with extra leading
+/// zeros, and the canonical spelling of zero never count
+/// (WS-A56).
 pub(crate) fn published_sequences(root: &Path, session: &str) -> Vec<i64> {
     let ck_dir = checkpoints_dir(root, session);
     let entries = match fs::read_dir(&ck_dir) {
@@ -180,8 +299,11 @@ pub(crate) fn published_sequences(root: &Path, session: &str) -> Vec<i64> {
     };
     let mut sequences = Vec::new();
     for entry in entries.flatten() {
+        if entry.file_type().is_err() {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_sequence_dir_name(&name) && entry.path().is_dir() {
+        if is_sequence_dir_name(&name) {
             if let Ok(sequence) = name.parse::<i64>() {
                 if sequence >= 1 && name == sequence_name(sequence) {
                     sequences.push(sequence);
@@ -232,11 +354,19 @@ pub(crate) fn load_manifest(root: &Path, session: &str, sequence: i64) -> Result
     check_checkpoint_links(root, session, sequence)?;
     let path = ck.join(MANIFEST_NAME);
     if !path.is_file() {
-        if ck.is_dir() {
+        if let Ok(meta) = fs::symlink_metadata(&ck) {
+            if meta.is_dir() {
+                return Err(corrupt_checkpoint(
+                    session,
+                    sequence,
+                    "its manifest is missing or is not a regular file, \
+                     so the checkpoint cannot be read",
+                ));
+            }
             return Err(corrupt_checkpoint(
                 session,
                 sequence,
-                "its manifest is missing or is not a regular file, \
+                "its sequence entry in the store is not a directory, \
                  so the checkpoint cannot be read",
             ));
         }
@@ -310,6 +440,17 @@ fn read_payload(
     sha256: &str,
     size: i128,
 ) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    if crate::manifest::path_has_windows_hazard(rel) {
+        return Err(corrupt_checkpoint(
+            session,
+            sequence,
+            &format!(
+                "the recorded path {} is not a valid Windows path",
+                crate::helpers::py_repr(rel)
+            ),
+        ));
+    }
     read_recorded(
         &join_rel(&ck.join(FILES_NAME), rel),
         session,
@@ -333,6 +474,19 @@ pub(crate) fn read_verified(
     sequence: i64,
     manifest: &Manifest,
 ) -> Result<VerifiedPayloads> {
+    #[cfg(windows)]
+    for directory in &manifest.directories {
+        if crate::manifest::path_has_windows_hazard(directory) {
+            return Err(corrupt_checkpoint(
+                session,
+                sequence,
+                &format!(
+                    "the recorded directory {} is not a valid Windows path",
+                    crate::helpers::py_repr(directory)
+                ),
+            ));
+        }
+    }
     let ck = checkpoint_dir(root, session, sequence);
     let mut entries = Vec::new();
     for entry in &manifest.files {
@@ -382,7 +536,21 @@ pub(crate) fn verify_payloads(
     session: &str,
     sequence: i64,
     manifest: &Manifest,
+    strict: bool,
 ) -> Result<()> {
+    #[cfg(windows)]
+    for directory in &manifest.directories {
+        if crate::manifest::path_has_windows_hazard(directory) {
+            return Err(corrupt_checkpoint(
+                session,
+                sequence,
+                &format!(
+                    "the recorded directory {} is not a valid Windows path",
+                    crate::helpers::py_repr(directory)
+                ),
+            ));
+        }
+    }
     let ck = checkpoint_dir(root, session, sequence);
     for entry in &manifest.files {
         read_payload(
@@ -395,8 +563,9 @@ pub(crate) fn verify_payloads(
         )?;
     }
     for database in &manifest.databases {
+        let mut bundle_hasher = strict.then(Sha256::new);
         for member in &database.members {
-            read_payload(
+            let data = read_payload(
                 &ck,
                 session,
                 sequence,
@@ -404,6 +573,22 @@ pub(crate) fn verify_payloads(
                 &member.sha256,
                 member.size,
             )?;
+            if let Some(hasher) = bundle_hasher.as_mut() {
+                hasher.update(&data);
+            }
+        }
+        if let Some(hasher) = bundle_hasher {
+            let actual = hex_lowercase(&hasher.finalize());
+            if actual != database.bundle_sha256 {
+                return Err(corrupt_checkpoint(
+                    session,
+                    sequence,
+                    &format!(
+                        "the bundle digest for {} does not match its recorded members",
+                        database.path
+                    ),
+                ));
+            }
         }
     }
     read_recorded(
