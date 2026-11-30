@@ -282,22 +282,23 @@ fn is_sequence_dir_name(name: &str) -> bool {
     name.len() >= 6 && name.chars().all(|c| c.is_ascii_digit())
 }
 
-/// The published sequences of a session, in order. Entry
-/// inspection uses symlink metadata via entry.file_type()
-/// rather than following Path::is_dir() (WS-25), so a broken
-/// symbolic link or regular file standing at a canonical
-/// positive sequence name counts here and surfaces as store
-/// corruption when read rather than hiding from list. Residue
-/// under a temporary name, alias spellings with extra leading
-/// zeros, and the canonical spelling of zero never count
-/// (WS-A56).
-pub(crate) fn published_sequences(root: &Path, session: &str) -> Vec<i64> {
+/// One pass over a session's checkpoint names, yielding each
+/// counted sequence beside whether its entry stands as a
+/// directory. Entry inspection uses symlink metadata via
+/// entry.file_type() rather than following Path::is_dir()
+/// (WS-25), so a broken symbolic link or regular file standing
+/// at a canonical positive sequence name counts here and
+/// surfaces as store corruption when read rather than hiding
+/// from list. Residue under a temporary name, alias spellings
+/// with extra leading zeros, and the canonical spelling of
+/// zero never count (WS-A56).
+fn sequence_slots(root: &Path, session: &str) -> Vec<(i64, bool)> {
     let ck_dir = checkpoints_dir(root, session);
     let entries = match fs::read_dir(&ck_dir) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
-    let mut sequences = Vec::new();
+    let mut slots = Vec::new();
     for entry in entries.flatten() {
         if entry.file_type().is_err() {
             continue;
@@ -306,13 +307,38 @@ pub(crate) fn published_sequences(root: &Path, session: &str) -> Vec<i64> {
         if is_sequence_dir_name(&name) {
             if let Ok(sequence) = name.parse::<i64>() {
                 if sequence >= 1 && name == sequence_name(sequence) {
-                    sequences.push(sequence);
+                    slots.push((sequence, entry.path().is_dir()));
                 }
             }
         }
     }
-    sequences.sort_unstable();
-    sequences
+    slots.sort_unstable();
+    slots
+}
+
+/// The published sequences of a session, in order, every
+/// counted slot, damaged or sound, so the readers surface a
+/// damaged slot as corruption instead of hiding it (WS-25).
+pub(crate) fn published_sequences(root: &Path, session: &str) -> Vec<i64> {
+    sequence_slots(root, session)
+        .into_iter()
+        .map(|(sequence, _)| sequence)
+        .collect()
+}
+
+/// The published sequences standing as directories, in order.
+/// These are the slots a new assignment builds on. A damaged
+/// slot counts for the readers but is not a checkpoint, so the
+/// assignment in checkpoint_inner takes its next sequence from
+/// the last directory standing and publish judges that exact
+/// name, link arm first, rather than the damage silently
+/// pushing the assignment past the slot it occupies (WS-25).
+pub(crate) fn published_directory_sequences(root: &Path, session: &str) -> Vec<i64> {
+    sequence_slots(root, session)
+        .into_iter()
+        .filter(|(_, stands_as_directory)| *stands_as_directory)
+        .map(|(sequence, _)| sequence)
+        .collect()
 }
 
 pub(crate) fn require_session(root: &Path, session: &str) -> Result<()> {

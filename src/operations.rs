@@ -15,7 +15,8 @@ use crate::model::{
 };
 use crate::store::{
     check_session_links, create_checkpoints_dir, load_manifest, locked, no_checkpoint,
-    now_isoformat, published_sequences, read_verified, require_session, verify_payloads,
+    now_isoformat, published_directory_sequences, published_sequences, read_verified,
+    require_session, verify_payloads,
 };
 use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, MEMORY_FILE_NAME};
 use sha2::{Digest, Sha256};
@@ -243,7 +244,8 @@ fn checkpoint_inner(
         .collect();
     create_checkpoints_dir(store, session)?;
     let sequences = published_sequences(store, session);
-    let sequence = match sequences.last() {
+    let directories = published_directory_sequences(store, session);
+    let sequence = match directories.last() {
         Some(last) => last.checked_add(1).ok_or_else(|| {
             Error::wayside(format!(
                 "session {session} stands at sequence {last} in the \
@@ -252,7 +254,17 @@ fn checkpoint_inner(
                 store.display()
             ))
         })?,
-        None => 1,
+        None => {
+            // No checkpoint stands as a directory yet, so the
+            // assignment takes the first slot carrying no counted
+            // entry at all, advancing past any damaged slots that
+            // predate the history of the session (WS-25).
+            let mut candidate = 1;
+            while sequences.contains(&candidate) {
+                candidate += 1;
+            }
+            candidate
+        }
     };
     let databases: Vec<DatabaseEntry> = bundles
         .iter()
