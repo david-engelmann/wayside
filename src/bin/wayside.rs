@@ -57,7 +57,7 @@ options:
 fn sub_usage(command: &str) -> &'static str {
     match command {
         "checkpoint" => {
-            "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          session"
+            "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          [--from-env-file PATH] [--resume] session"
         }
         "restore" => "usage: wayside restore [-h] --target TARGET session sequence",
         "rewind" => "usage: wayside rewind [-h] --target TARGET session sequence",
@@ -72,7 +72,7 @@ fn sub_usage(command: &str) -> &'static str {
 fn sub_help(command: &str) -> String {
     let body = match command {
         "checkpoint" => {
-            "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable"
+            "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable\n  --from-env-file PATH\n                   read env pairs from a file holding one pair per line,\n                   with comment lines and blank lines aside\n  --resume         ingest a standing wayside.env and wayside.memory in\n                   the state directory as the env pairs and the memory\n                   document"
         }
         "verify" => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --strict     recompute and check every database bundle digest"
@@ -600,8 +600,14 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "checkpoint" => parse_sub(
             &command,
             &rest,
-            &["--state", "--memory", "--env", "--database"],
-            &[],
+            &[
+                "--state",
+                "--memory",
+                "--env",
+                "--database",
+                "--from-env-file",
+            ],
+            &["--resume"],
             1,
         ),
         "restore" | "rewind" => parse_sub(&command, &rest, &["--target"], &[], 2),
@@ -657,7 +663,8 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 .map(|(_, value)| value.clone())
                 .collect();
             let env = parse_env(&pairs)?;
-            let memory = read_memory(option_value(&args, "--memory"))?;
+            let memory_arg = option_value(&args, "--memory");
+            let memory = read_memory(memory_arg)?;
             let state = option_value(&args, "--state").unwrap();
             let databases: Vec<String> = args
                 .options
@@ -665,13 +672,18 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 .filter(|(name, _)| name == "--database")
                 .map(|(_, value)| value.clone())
                 .collect();
-            let manifest = wayside::checkpoint_with_databases(
+            let sources = wayside::IngestSources {
+                env_file: option_value(&args, "--from-env-file").map(Path::new),
+                resume: args.has_flag("--resume"),
+            };
+            let manifest = wayside::checkpoint_with_ingestion(
                 &store,
                 &session,
                 Path::new(state),
                 Some(&env),
-                &memory,
+                memory_arg.map(|_| memory.as_slice()),
                 &databases,
+                sources,
             )?;
             print_output(&format!(
                 "session {} checkpoint {}\n",

@@ -5,9 +5,11 @@ use crate::capture::{
     read_bundle_pass, read_state_tree, readings_agree, temporary_hex, validate_declarations,
     write_entries, StateTreeReader,
 };
+use crate::envfile::read_env_file;
 use crate::errors::{CapturedBundle, Error, Result};
 use crate::helpers::{
-    hex_lowercase, py_repr, sha256_hex, validate_env, validate_sequence, validate_session_id,
+    hex_lowercase, path_is_link_or_reparse, py_repr, sha256_hex, validate_env, validate_sequence,
+    validate_session_id,
 };
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
@@ -25,6 +27,21 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// The ingestion sources of WS-26: one env file a caller
+/// names to be read as env pairs, and the resume flag that
+/// reads a standing wayside.env and wayside.memory in the
+/// state directory as the tree's env file and memory
+/// document. The default carries neither source, which is the
+/// standing checkpoint exactly.
+#[derive(Clone, Copy, Default)]
+pub struct IngestSources<'a> {
+    /// The env file to read as env pairs, if one is named.
+    pub env_file: Option<&'a Path>,
+    /// Whether standing generated files in the state
+    /// directory are ingested instead of refused.
+    pub resume: bool,
+}
 
 /// Record a new checkpoint of the session from the state
 /// directory. The state tree and the declared env pairs and
@@ -59,7 +76,45 @@ pub fn checkpoint_with_reader(
     memory: &[u8],
     reader: &StateTreeReader,
 ) -> Result<Manifest> {
-    checkpoint_inner(store, session, state_dir, env, memory, &[], reader)
+    checkpoint_inner(
+        store,
+        session,
+        state_dir,
+        env,
+        Some(memory),
+        &[],
+        reader,
+        IngestSources::default(),
+    )
+}
+
+/// Record a new checkpoint with the ingestion sources of
+/// WS-26. The env pairs compose per seat with the precedence
+/// of the obligation, explicit pairs over a named env file
+/// over a standing wayside.env, and a named memory document
+/// over a standing wayside.memory, and a memory of None names
+/// no document, so the standing document or the empty default
+/// stands. Declared databases ride the same call, so one
+/// checkpoint can carry every source at once.
+pub fn checkpoint_with_ingestion(
+    store: &Path,
+    session: &str,
+    state_dir: &Path,
+    env: Option<&BTreeMap<String, String>>,
+    memory: Option<&[u8]>,
+    databases: &[String],
+    sources: IngestSources<'_>,
+) -> Result<Manifest> {
+    checkpoint_inner(
+        store,
+        session,
+        state_dir,
+        env,
+        memory,
+        databases,
+        &StateTreeReader::new(),
+        sources,
+    )
 }
 
 /// Record a new checkpoint declaring database bundles
@@ -83,9 +138,10 @@ pub fn checkpoint_with_databases(
         session,
         state_dir,
         env,
-        memory,
+        Some(memory),
         databases,
         &StateTreeReader::new(),
+        IngestSources::default(),
     )
 }
 
@@ -100,21 +156,75 @@ pub fn checkpoint_with_databases_and_reader(
     databases: &[String],
     reader: &StateTreeReader,
 ) -> Result<Manifest> {
-    checkpoint_inner(store, session, state_dir, env, memory, databases, reader)
+    checkpoint_inner(
+        store,
+        session,
+        state_dir,
+        env,
+        Some(memory),
+        databases,
+        reader,
+        IngestSources::default(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn checkpoint_inner(
     store: &Path,
     session: &str,
     state_dir: &Path,
     env: Option<&BTreeMap<String, String>>,
-    memory: &[u8],
+    memory: Option<&[u8]>,
     declared: &[String],
     reader: &StateTreeReader,
+    sources: IngestSources<'_>,
 ) -> Result<Manifest> {
     validate_session_id(session)?;
-    let env_map = env.cloned().unwrap_or_default();
+    // The ingestion of WS-26, before the walk and before the
+    // lock, so a file refusal consumes no sequence exactly as
+    // every capture refusal stands. A named env file is read
+    // whole. Under resume, a standing wayside.env that is a
+    // regular file and not a link is read as the tree's env
+    // file, and a standing wayside.memory of the same shape is
+    // read as the memory document when no document is named.
+    // Any other shape at those names is left standing for the
+    // walk to refuse under WS-1, and a state directory that
+    // does not stand is left for the standing refusal below.
+    let mut file_env: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(env_path) = sources.env_file {
+        file_env = read_env_file(env_path, &env_path.display().to_string())?;
+    } else if sources.resume && state_dir.is_dir() {
+        let standing = state_dir.join(ENV_FILE_NAME);
+        if standing.is_file() && !path_is_link_or_reparse(&standing) {
+            file_env = read_env_file(&standing, &standing.display().to_string())?;
+        }
+    }
+    let mut standing_memory: Option<Vec<u8>> = None;
+    if sources.resume && memory.is_none() && state_dir.is_dir() {
+        let standing = state_dir.join(MEMORY_FILE_NAME);
+        if standing.is_file() && !path_is_link_or_reparse(&standing) {
+            standing_memory = Some(fs::read(&standing).map_err(|exc| {
+                Error::wayside(format!(
+                    "the memory document at {} cannot be read, {exc}",
+                    standing.display()
+                ))
+            })?);
+        }
+    }
+    // Composition per seat, explicit over file over standing,
+    // with the composed pairs validated once, at the seat the
+    // declared pairs were validated at before this slice.
+    let mut env_map = file_env;
+    if let Some(explicit) = env {
+        for (key, value) in explicit {
+            env_map.insert(key.clone(), value.clone());
+        }
+    }
     validate_env(&env_map)?;
+    let memory: &[u8] = match memory {
+        Some(named) => named,
+        None => standing_memory.as_deref().unwrap_or(&[]),
+    };
     let declared = validate_declarations(declared)?;
     if !state_dir.is_dir() {
         return Err(Error::wayside(format!(
@@ -122,7 +232,7 @@ fn checkpoint_inner(
             state_dir.display()
         )));
     }
-    let (mut walked, walked_directories) = read_state_tree(state_dir, reader)?;
+    let (mut walked, walked_directories) = read_state_tree(state_dir, reader, sources.resume)?;
     // Standing and bound validation against the walked list:
     // each declared path must name a regular file the walk
     // read, and the standing members of each bundle must sum
