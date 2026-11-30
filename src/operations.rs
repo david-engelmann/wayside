@@ -1,8 +1,8 @@
 //! The operations, checkpoint and restore and rewind and fork and the readers.
 
 use crate::blobs::{
-    copy_file_plain, hash_stream, manifest_is_v3, materialize_blob, store_is_v3_initialized,
-    BlobWriter, STREAM_CHUNK,
+    copy_file_plain, manifest_is_v3, materialize_blob, store_is_v3_initialized, BlobWriter,
+    STREAM_CHUNK,
 };
 use crate::capture::{
     bound_error, bundle_names, changed_during_capture, join_rel, new_manifest, new_manifest_v3,
@@ -621,10 +621,14 @@ fn capture_bundle_v3(
             }
             Err(_) => return Err(changed_during_capture(declared_rel)),
         }
-        let mut file =
-            fs::File::open(&member_path).map_err(|_| changed_during_capture(declared_rel))?;
-        let (sha, size) =
-            hash_stream(&mut file).map_err(|_| changed_during_capture(declared_rel))?;
+        let mut pass_hasher = Sha256::new();
+        let size = reader
+            .read_chunks(&member_path, &mut |chunk: &[u8]| -> io::Result<()> {
+                pass_hasher.update(chunk);
+                Ok(())
+            })
+            .map_err(|_| changed_during_capture(declared_rel))?;
+        let sha = hex_lowercase(&pass_hasher.finalize());
         total += size as u128;
         if total > BUNDLE_BOUND as u128 {
             return Err(bound_error(declared_rel));
@@ -686,10 +690,14 @@ fn capture_bundle_v3(
     }
     for (member_rel, first_sha, first_size) in &first {
         let member_path = join_rel(state_dir, member_rel);
-        let mut file =
-            fs::File::open(&member_path).map_err(|_| changed_during_capture(declared_rel))?;
-        let (sha, size) =
-            hash_stream(&mut file).map_err(|_| changed_during_capture(declared_rel))?;
+        let mut pass_hasher = Sha256::new();
+        let size = reader
+            .read_chunks(&member_path, &mut |chunk: &[u8]| -> io::Result<()> {
+                pass_hasher.update(chunk);
+                Ok(())
+            })
+            .map_err(|_| changed_during_capture(declared_rel))?;
+        let sha = hex_lowercase(&pass_hasher.finalize());
         if sha != *first_sha || size != *first_size {
             return Err(changed_during_capture(declared_rel));
         }
