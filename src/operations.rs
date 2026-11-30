@@ -399,18 +399,33 @@ fn checkpoint_inner(
     }
     let _lock = locked(store)?;
     check_session_links(store, session)?;
+    // Whether this write stands as a /3 write (WS-29), the
+    // request in the call or the store's initialization,
+    // judged again under the lock at the seat the write
+    // branches on, so the proof below and the write follow
+    // one standing.
+    let write_v3 = v3_requested || store_is_v3_initialized(store);
     // The two pass proof of WS-13, under the store lock: read
     // every bundle twice and refuse a bundle whose readings
-    // disagree, before any sequence is assigned.
+    // disagree, before any sequence is assigned. The proof
+    // runs on the /1 and /2 path alone, because on the /3
+    // path its two readings are the streaming passes of the
+    // bracket in capture_bundle_v3 (WS-30), which stream-hash
+    // each member on either side of its disk copy into its
+    // blob, so a /3 capture holds no whole member in memory
+    // and reads each member only through the bracket.
     let mut bundles: Vec<CapturedBundle> = Vec::new();
-    for rel in &declared {
-        let first = read_bundle_pass(state_dir, rel, reader)?;
-        let second = read_bundle_pass(state_dir, rel, reader)?;
-        let first_hashes: Vec<String> = first.iter().map(|(_, data)| sha256_hex(data)).collect();
-        if !readings_agree(&first, &first_hashes, &second) {
-            return Err(changed_during_capture(rel));
+    if !write_v3 {
+        for rel in &declared {
+            let first = read_bundle_pass(state_dir, rel, reader)?;
+            let second = read_bundle_pass(state_dir, rel, reader)?;
+            let first_hashes: Vec<String> =
+                first.iter().map(|(_, data)| sha256_hex(data)).collect();
+            if !readings_agree(&first, &first_hashes, &second) {
+                return Err(changed_during_capture(rel));
+            }
+            bundles.push((rel.clone(), first, first_hashes));
         }
-        bundles.push((rel.clone(), first, first_hashes));
     }
     create_checkpoints_dir(store, session)?;
     let sequences = published_sequences(store, session);
@@ -440,7 +455,7 @@ fn checkpoint_inner(
     // the store stands initialized, the checkpoint is written
     // as wayside-checkpoint/3 with its payloads in the blob
     // store, and the standing write below never runs.
-    if v3_requested || store_is_v3_initialized(store) {
+    if write_v3 {
         return write_checkpoint_v3(
             store,
             session,

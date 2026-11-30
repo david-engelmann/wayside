@@ -166,6 +166,23 @@ impl StateTreeReader {
         reader
     }
 
+    /// A reader that serves the given bytes for the named path
+    /// from its fourth bundle read onward, staging a member
+    /// that changes only after the three readings of the /3
+    /// bracket have passed (WS-30), so a capture that reads
+    /// the member a fourth time, as a whole-buffer proof
+    /// running beside the bracket would, sees bytes the
+    /// bracket's own readings never see.
+    pub fn altering_bytes_on_fourth_read(path: &Path, bytes: Vec<u8>) -> StateTreeReader {
+        let mut reader = StateTreeReader::new();
+        reader.byte_rules.push(ByteRule {
+            path: path.to_path_buf(),
+            from_read: 4,
+            fate: ByteFate::Serve(bytes),
+        });
+        reader
+    }
+
     /// A reader that reports the named path standing with the
     /// given size from its second standing probe onward,
     /// staging a sidecar that appears between the two passes.
