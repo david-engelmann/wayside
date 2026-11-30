@@ -205,8 +205,11 @@ pub(crate) fn copy_file_plain(source: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The outcome of one platform clone attempt.
+/// The outcome of one platform clone attempt. On Windows
+/// every materialization streams, so the cloned outcome is
+/// never constructed there.
 enum CloneAttempt {
+    #[cfg_attr(windows, allow(dead_code))]
     Cloned,
     Unsupported,
 }
