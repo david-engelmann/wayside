@@ -50,7 +50,7 @@ jobs:
       - name: Run the tests
         run: cargo test --locked
       - name: Run the codepoint scan
-        run: cargo run --locked --bin codepoint_scan
+        run: cargo run --locked -p codepoint_scan
       - name: Check the formatting
         run: cargo fmt --check
       - name: Run the linter

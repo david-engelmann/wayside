@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "bindings"]
-default-members = ["."]
+members = [".", "crates/codepoint_scan", "bindings"]
+default-members = [".", "crates/codepoint_scan"]
 resolver = "2"
 
 [package]
@@ -18,10 +18,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "wayside"
 path = "src/bin/wayside.rs"
-
-[[bin]]
-name = "codepoint_scan"
-path = "src/bin/codepoint_scan.rs"
 
 [dependencies]
 serde = "1"

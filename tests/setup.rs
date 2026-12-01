@@ -22,7 +22,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 const MARKER: &str = "<!-- repo annex below this line -->";
 const GATE_COMMAND: &str = "cargo test";
-const SCAN_COMMAND: &str = "cargo run --bin codepoint_scan";
+const SCAN_COMMAND: &str = "cargo run -p codepoint_scan";
 const FMT_COMMAND: &str = "cargo fmt --check";
 const CLIPPY_COMMAND: &str = "cargo clippy --all-targets -- -D warnings";
 
@@ -1238,7 +1238,7 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
     for seat in [
         "Verify manifest version parity and tag match",
         "cargo test --locked",
-        "cargo run --locked --bin codepoint_scan",
+        "cargo run --locked -p codepoint_scan",
         "cargo fmt --check",
         "cargo clippy --locked --all-targets -- -D warnings",
         "cargo package --locked -p wayside",

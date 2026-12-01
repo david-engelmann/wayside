@@ -21,7 +21,7 @@ jobs:
       - name: Run the tests
         run: cargo test
       - name: Run the codepoint scan
-        run: cargo run --bin codepoint_scan
+        run: cargo run -p codepoint_scan
       - name: Check the formatting
         run: cargo fmt --check
       - name: Run the linter
@@ -44,7 +44,7 @@ jobs:
       - name: Run the tests
         run: cargo test
       - name: Run the codepoint scan
-        run: cargo run --bin codepoint_scan
+        run: cargo run -p codepoint_scan
       - name: Check the formatting
         run: cargo fmt --check
       - name: Run the linter
