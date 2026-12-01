@@ -9,12 +9,14 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use wayside::{
-    checkpoint, checkpoint_with_options, gc, list_checkpoints, verify_checkpoint,
-    CheckpointOptions, Error, IngestSources,
+    checkpoint, checkpoint_with_options, fork, gc, list_checkpoints, prune, show,
+    verify_checkpoint, CheckpointOptions, Error, IngestSources, PruneSelection,
 };
 mod common;
 
-use common::{damage_manifest_text, expect_error, make_state, run_cli, sha256_hex};
+use common::{
+    checkpoint_dir, damage_manifest_text, expect_error, make_state, run_cli, sha256_hex,
+};
 
 fn temp_dir(tag: &str) -> PathBuf {
     common::temp_dir("wayside-maintenance", tag)
@@ -483,6 +485,319 @@ fn cli_gc_prints_the_summary_line() {
         out.stdout,
         "gc examined 3 blobs, kept 2, removed 1 blobs and 0 staging files, reclaimed 14 bytes\n"
     );
+}
+
+fn mark_path(store: &Path, session: &str) -> PathBuf {
+    store
+        .join("sessions")
+        .join(session)
+        .join("next_sequence")
+}
+
+fn mark_text(store: &Path, session: &str) -> String {
+    fs::read_to_string(mark_path(store, session)).unwrap()
+}
+
+fn sequences_of(store: &Path, session: &str) -> Vec<i64> {
+    list_checkpoints(store, session)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.sequence)
+        .collect()
+}
+
+fn checkpoint_three(store: &Path, session: &str, state: &Path) {
+    let env = env_of(&[("K", "V")]);
+    for index in 0..3 {
+        checkpoint(store, session, state, Some(&env), b"memory").unwrap();
+        let _ = index;
+    }
+}
+
+#[test]
+fn checkpoint_writes_the_mark_and_advances_it() {
+    let base = temp_dir("mark-written");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    assert_eq!(mark_text(&store, "alpha"), "2\n");
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    assert_eq!(mark_text(&store, "alpha"), "3\n");
+}
+
+#[test]
+fn prune_by_sequence_deletes_exactly_it() {
+    let base = temp_dir("prune-sequence");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    checkpoint_three(&store, "alpha", &state);
+    let report = prune(&store, "alpha", PruneSelection::Sequence(2)).unwrap();
+    assert_eq!(report.removed, vec![2]);
+    assert_eq!(sequences_of(&store, "alpha"), vec![1, 3]);
+    assert_eq!(
+        mark_text(&store, "alpha"),
+        "4\n",
+        "prune never lowers the mark"
+    );
+}
+
+#[test]
+fn prune_keep_last_keeps_the_newest_counted() {
+    let base = temp_dir("prune-keep-last");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    checkpoint_three(&store, "alpha", &state);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    let report = prune(&store, "alpha", PruneSelection::KeepLast(2)).unwrap();
+    assert_eq!(report.removed, vec![1, 2]);
+    assert_eq!(sequences_of(&store, "alpha"), vec![3, 4]);
+    let report = prune(&store, "alpha", PruneSelection::KeepLast(0)).unwrap();
+    assert_eq!(report.removed, vec![3, 4]);
+    assert_eq!(sequences_of(&store, "alpha"), Vec::<i64>::new());
+    assert!(
+        store.join("sessions").join("alpha").is_dir(),
+        "an emptied session directory stands with its mark"
+    );
+    assert_eq!(mark_text(&store, "alpha"), "5\n");
+}
+
+#[test]
+fn checkpoint_after_a_full_prune_continues_past_the_pruned_numbers() {
+    let base = temp_dir("prune-then-write");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    checkpoint_three(&store, "alpha", &state);
+    prune(&store, "alpha", PruneSelection::KeepLast(0)).unwrap();
+    let env = env_of(&[("K", "V")]);
+    let written = checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    assert_eq!(
+        written.sequence, 4,
+        "a sequence once published is never assigned again"
+    );
+    assert_eq!(mark_text(&store, "alpha"), "5\n");
+}
+
+#[test]
+fn fork_into_an_emptied_session_assigns_from_the_mark() {
+    let base = temp_dir("fork-emptied");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    let first = fork(&store, "alpha", 1, "beta").unwrap();
+    assert_eq!(first.sequence, 1);
+    prune(&store, "beta", PruneSelection::KeepLast(0)).unwrap();
+    let second = fork(&store, "alpha", 1, "beta").unwrap();
+    assert_eq!(
+        second.sequence, 2,
+        "the fork assigns from the mark like a checkpoint does"
+    );
+    let out = run_cli(&store, &["fork", "alpha", "1", "gamma"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    prune(&store, "gamma", PruneSelection::KeepLast(0)).unwrap();
+    let out = run_cli(&store, &["fork", "alpha", "1", "gamma"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(
+        out.stdout,
+        "forked session alpha checkpoint 1 to session gamma checkpoint 2\n",
+        "the fork line prints the manifest's real sequence"
+    );
+}
+
+#[test]
+fn legacy_store_derives_as_before_and_gains_the_mark() {
+    let base = temp_dir("mark-legacy");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    // Stand the store as a legacy store, with no mark.
+    fs::remove_file(mark_path(&store, "alpha")).unwrap();
+    let written = checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    assert_eq!(written.sequence, 3, "absence derives exactly as before");
+    assert_eq!(mark_text(&store, "alpha"), "4\n");
+    // And where prune reaches a legacy session first, it
+    // writes the mark at the standing derivation before it
+    // deletes anything.
+    fs::remove_file(mark_path(&store, "alpha")).unwrap();
+    let report = prune(&store, "alpha", PruneSelection::Sequence(1)).unwrap();
+    assert_eq!(report.removed, vec![1]);
+    assert_eq!(mark_text(&store, "alpha"), "4\n");
+    let written = checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    assert_eq!(written.sequence, 4);
+}
+
+#[test]
+fn corrupt_mark_refuses_a_write_naming_the_file() {
+    let base = temp_dir("mark-corrupt");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    fs::write(mark_path(&store, "alpha"), b"not a number\n").unwrap();
+    let error = expect_error(checkpoint(
+        &store,
+        "alpha",
+        &state,
+        Some(&env),
+        b"memory",
+    ));
+    match &error {
+        Error::Corrupt(message) => {
+            assert!(
+                message.contains("next sequence record")
+                    && message.contains("not hold a positive integer"),
+                "the refusal names the mark and its damage: {message}"
+            );
+        }
+        other => panic!("a corrupt mark must refuse as Corrupt, got {other:?}"),
+    }
+    let error = expect_error(prune(&store, "alpha", PruneSelection::KeepLast(0)));
+    match &error {
+        Error::Corrupt(_) => {}
+        other => panic!("prune is a writing operation and refuses too, got {other:?}"),
+    }
+    // Readers never read the mark, so the damage does not
+    // reach them.
+    assert_eq!(sequences_of(&store, "alpha"), vec![1]);
+    show(&store, "alpha", 1).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_mark_refuses_a_write_as_corrupt() {
+    let base = temp_dir("mark-linked");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    fs::remove_file(mark_path(&store, "alpha")).unwrap();
+    std::os::unix::fs::symlink(base.join("elsewhere"), mark_path(&store, "alpha")).unwrap();
+    let error = expect_error(checkpoint(
+        &store,
+        "alpha",
+        &state,
+        Some(&env),
+        b"memory",
+    ));
+    match &error {
+        Error::Corrupt(message) => {
+            assert!(
+                message.contains("next sequence record") && message.contains("symbolic link"),
+                "the refusal names the mark as a link: {message}"
+            );
+        }
+        other => panic!("a linked mark must refuse as Corrupt, got {other:?}"),
+    }
+}
+
+#[test]
+fn prune_refuses_a_slot_standing_as_a_file_and_deletes_nothing() {
+    let base = temp_dir("prune-file-slot");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    let slot = checkpoint_dir(&store, "alpha", 2);
+    fs::remove_dir_all(&slot).unwrap();
+    fs::write(&slot, b"damage").unwrap();
+    let error = expect_error(prune(&store, "alpha", PruneSelection::Sequence(2)));
+    match &error {
+        Error::Corrupt(message) => {
+            assert!(
+                message.contains("something other than a directory"),
+                "the refusal names the slot's standing: {message}"
+            );
+        }
+        other => panic!("a file standing at a slot must refuse as Corrupt, got {other:?}"),
+    }
+    let error = expect_error(prune(&store, "alpha", PruneSelection::KeepLast(0)));
+    match &error {
+        Error::Corrupt(_) => {}
+        other => panic!("the keep-last form judges the same slot, got {other:?}"),
+    }
+    assert!(
+        checkpoint_dir(&store, "alpha", 1).is_dir(),
+        "a refused prune deletes nothing, not even the sound slots"
+    );
+}
+
+#[test]
+fn prune_of_a_damaged_slot_needs_no_manifest() {
+    let base = temp_dir("prune-damaged");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    damage_manifest_text(&store, "alpha", 2, &|text| {
+        text[..text.len() / 2].to_string()
+    });
+    let report = prune(&store, "alpha", PruneSelection::Sequence(2)).unwrap();
+    assert_eq!(report.removed, vec![2]);
+    assert_eq!(sequences_of(&store, "alpha"), vec![1]);
+}
+
+#[test]
+fn prune_by_sequence_of_an_uncounted_sequence_is_the_no_checkpoint_refusal() {
+    let base = temp_dir("prune-uncounted");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    let error = expect_error(prune(&store, "alpha", PruneSelection::Sequence(9)));
+    match &error {
+        Error::NotFound(message) => {
+            assert!(
+                message.contains("session alpha holds no checkpoint 9"),
+                "the standing refusal names the sequence: {message}"
+            );
+        }
+        other => panic!("an uncounted sequence must refuse as NotFound, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_prune_prints_the_summary_and_refuses_bad_flag_combinations() {
+    let base = temp_dir("prune-cli");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    checkpoint_three(&store, "alpha", &state);
+    let out = run_cli(&store, &["prune", "alpha", "--keep-last", "1"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "pruned session alpha checkpoints 1, 2\n");
+    let out = run_cli(
+        &store,
+        &["prune", "alpha", "--sequence", "3", "--keep-last", "1"],
+    );
+    assert_eq!(out.status, 2);
+    assert!(
+        out.stderr.contains("not allowed with argument"),
+        "both forms refuse at the parser: {}",
+        out.stderr
+    );
+    let out = run_cli(&store, &["prune", "alpha"]);
+    assert_eq!(out.status, 2);
+    assert!(
+        out.stderr
+            .contains("one of the arguments --sequence --keep-last is required"),
+        "neither form refuses at the parser: {}",
+        out.stderr
+    );
+    let out = run_cli(&store, &["prune", "alpha", "--keep-last", "-1"]);
+    assert_ne!(out.status, 0);
+    assert!(
+        out.stderr.contains("invalid keep-last"),
+        "a negative keep-last refuses in the InvalidName family: {}",
+        out.stderr
+    );
+    let out = run_cli(&store, &["prune", "alpha", "--sequence", "3"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "pruned session alpha checkpoints 3\n");
 }
 
 #[cfg(unix)]

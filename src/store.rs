@@ -9,7 +9,7 @@ use crate::model::Manifest;
 use crate::reader::{duplicate_key_of, StrictValue};
 use crate::{
     BLOBS_LOCK_NAME, CHECKPOINTS_NAME, FILES_NAME, LOCK_NAME, MANIFEST_NAME, MEMORY_NAME,
-    SESSIONS_NAME,
+    NEXT_SEQUENCE_NAME, SESSIONS_NAME,
 };
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -431,6 +431,154 @@ pub(crate) fn sessions_census(root: &Path) -> Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
+}
+
+/// The path of a session's next_sequence high-water mark
+/// (WS-39), inside the session directory beside its
+/// checkpoints directory.
+pub(crate) fn mark_path(root: &Path, session: &str) -> PathBuf {
+    session_dir(root, session).join(NEXT_SEQUENCE_NAME)
+}
+
+fn parse_mark(body: &str) -> Option<i128> {
+    if body.is_empty() || !body.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match body.parse::<i128>() {
+        Ok(value) if value >= 1 => Some(value),
+        _ => None,
+    }
+}
+
+/// Read a session's high-water mark (WS-39), under the store
+/// lock at a writing seat. Absence is the legacy case and
+/// reads as None. A mark standing as a link, or standing as
+/// something other than a regular file, or holding anything
+/// other than a positive integer, refuses as corrupt naming
+/// the file, because a store record the writer cannot read
+/// is damage and silently deriving past it would hide the
+/// damage. Readers never call this. The mark is read at
+/// i128 width because a session that has published at the
+/// top of the sequence range carries a mark one past it,
+/// which no i64 holds.
+pub(crate) fn read_mark(root: &Path, session: &str) -> Result<Option<i128>> {
+    let path = mark_path(root, session);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(Error::Corrupt(format!(
+            "the store is corrupt, the next sequence record at {} is a symbolic link, \
+             and the store holds only real directories and regular files",
+            path.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(Error::Corrupt(format!(
+            "the store is corrupt, the next sequence record at {} does not stand \
+             as a regular file, so no sequence can be assigned from it",
+            path.display()
+        )));
+    }
+    let text = fs::read_to_string(&path).map_err(|exc| {
+        Error::wayside(format!(
+            "the store at {} cannot be read, {exc}",
+            root.display()
+        ))
+    })?;
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    match parse_mark(body) {
+        Some(value) => Ok(Some(value)),
+        None => Err(Error::Corrupt(format!(
+            "the store is corrupt, the next sequence record at {} does not hold \
+             a positive integer, so no sequence can be assigned from it",
+            path.display()
+        ))),
+    }
+}
+
+/// Write a session's high-water mark (WS-39), decimal text
+/// with a trailing newline, written and synced under the
+/// store lock.
+pub(crate) fn write_mark(root: &Path, session: &str, next: i128) -> Result<()> {
+    let write_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be written, {exc}",
+            root.display()
+        ))
+    };
+    let dir = session_dir(root, session);
+    fs::create_dir_all(&dir).map_err(write_err)?;
+    write_and_sync(&mark_path(root, session), format!("{next}\n").as_bytes())
+        .map_err(write_err)?;
+    sync_dir(&dir).map_err(write_err)?;
+    Ok(())
+}
+
+/// The standing derivation of a session's next sequence
+/// (WS-4, WS-25): the last directory-standing sequence plus
+/// one, or the first slot carrying no counted entry where no
+/// checkpoint stands as a directory. `what` names the
+/// operation the refusal sentence refuses.
+pub(crate) fn derived_sequence(root: &Path, session: &str, what: &str) -> Result<i64> {
+    let directories = published_directory_sequences(root, session);
+    match directories.last() {
+        Some(last) => last.checked_add(1).ok_or_else(|| {
+            Error::wayside(format!(
+                "session {session} stands at sequence {last} in the \
+                 store at {}, and no sequence past it can be \
+                 assigned, so {what} is refused",
+                root.display()
+            ))
+        }),
+        None => {
+            let counted = published_sequences(root, session);
+            let mut candidate = 1;
+            while counted.contains(&candidate) {
+                candidate += 1;
+            }
+            Ok(candidate)
+        }
+    }
+}
+
+/// Assign the next sequence for a session (WS-39), under the
+/// store lock at a writing seat: the greater of the mark,
+/// where one stands, and the standing derivation, so a
+/// damaged-low mark can never reuse a number. The assignment
+/// itself writes nothing. The mark advances at
+/// advance_mark, as the publication of the assignment
+/// completes under the same lock hold, so a writer killed
+/// or refused before publication leaves the mark where it
+/// stood and the standing derivation, which derives from
+/// what stands, covers the unpublished number.
+pub(crate) fn assign_sequence(root: &Path, session: &str, what: &str) -> Result<i64> {
+    let derived = derived_sequence(root, session, what)?;
+    let assigned = match read_mark(root, session)? {
+        Some(mark) => (derived as i128).max(mark),
+        None => derived as i128,
+    };
+    if assigned > i64::MAX as i128 {
+        return Err(Error::wayside(format!(
+            "session {session} stands at sequence {} in the \
+             store at {}, and no sequence past it can be \
+             assigned, so {what} is refused",
+            i64::MAX,
+            root.display()
+        )));
+    }
+    Ok(assigned as i64)
+}
+
+/// Advance a session's high-water mark past a sequence whose
+/// publication has completed (WS-39), under the store lock
+/// the writer still holds: the mark is written at the
+/// assigned value plus one, so a sequence once published is
+/// never assigned again, even after every checkpoint of the
+/// session is pruned.
+pub(crate) fn advance_mark(root: &Path, session: &str, assigned: i64) -> Result<()> {
+    write_mark(root, session, assigned as i128 + 1)
 }
 
 pub(crate) fn require_session(root: &Path, session: &str) -> Result<()> {

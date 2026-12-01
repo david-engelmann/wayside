@@ -20,8 +20,8 @@ use std::process::ExitCode;
 
 use wayside::Error;
 
-const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc} ...";
-const COMMANDS: [&str; 9] = [
+const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune} ...";
+const COMMANDS: [&str; 10] = [
     "checkpoint",
     "restore",
     "rewind",
@@ -31,16 +31,17 @@ const COMMANDS: [&str; 9] = [
     "verify",
     "compare",
     "gc",
+    "prune",
 ];
 
 const MAIN_HELP: &str = "usage: wayside [-h] --store STORE
-               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc} ...
+               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune} ...
 
 Checkpoint the working state of an agent session so it can be resumed, forked,
 or rewound after the process is gone.
 
 positional arguments:
-  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc}
+  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune}
     checkpoint          record a new checkpoint of a session
     restore             materialize one checkpoint into a target directory
     rewind              restore a checkpoint earlier than the newest one
@@ -50,6 +51,7 @@ positional arguments:
     verify              verify one checkpoint against its recorded hashes
     compare             compare the recorded databases of two checkpoints
     gc                  collect the store's unreferenced blobs
+    prune               delete counted checkpoints of a session
 
 options:
   -h, --help            show this help message and exit
@@ -72,6 +74,7 @@ fn sub_usage(command: &str) -> &'static str {
         "verify" => "usage: wayside verify [-h] [--strict] session sequence",
         "compare" => "usage: wayside compare [-h] session first second",
         "gc" => "usage: wayside gc [-h] [--dry-run]",
+        "prune" => "usage: wayside prune [-h] [--sequence SEQUENCE] [--keep-last N] session",
         _ => "usage: wayside show [-h] session sequence",
     }
 }
@@ -101,6 +104,9 @@ fn sub_help(command: &str) -> String {
         }
         "gc" => {
             "options:\n  -h, --help   show this help message and exit\n  --dry-run    report what the sweep would collect and delete nothing"
+        }
+        "prune" => {
+            "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit\n  --sequence SEQUENCE\n                   delete exactly the checkpoint of this sequence\n  --keep-last N\n                   keep the N newest counted checkpoints and delete\n                   every earlier counted one"
         }
         _ => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit"
@@ -406,6 +412,16 @@ fn sequence_arg(text: &str) -> Result<i64, Error> {
     })
 }
 
+fn keep_last_arg(text: &str) -> Result<u64, Error> {
+    match python_int(text) {
+        Some(value) if value >= 0 => Ok(value as u64),
+        _ => Err(Error::InvalidName(format!(
+            "invalid keep-last {}, use a non-negative integer",
+            wayside::py_repr(text)
+        ))),
+    }
+}
+
 fn lease_epoch_arg(text: &str) -> Result<i128, Error> {
     python_int_wide(text).ok_or_else(|| {
         Error::InvalidName(format!(
@@ -636,7 +652,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             MAIN_USAGE,
             "wayside",
             &format!(
-                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc')",
+                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc', 'prune')",
                 wayside::py_repr(&command)
             ),
         ));
@@ -670,6 +686,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "verify" => parse_sub(&command, &rest, &[], &["--strict"], 2),
         "compare" => parse_sub(&command, &rest, &[], &[], 3),
         "gc" => parse_sub(&command, &rest, &[], &["--dry-run"], 0),
+        "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &[], 1),
         _ => parse_sub(&command, &rest, &[], &[], 2),
     };
     let args = match parsed {
@@ -688,10 +705,46 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "list" => require(&command, &args, &["session"], &[]),
         "compare" => require(&command, &args, &["session", "first", "second"], &[]),
         "gc" => require(&command, &args, &[], &[]),
+        "prune" => require(&command, &args, &["session"], &[]),
         _ => require(&command, &args, &["session", "sequence"], &[]),
     };
     if let Err(failure) = required {
         return Ok(failure.fail());
+    }
+    if command == "prune" {
+        // The two selection forms are mutually exclusive and
+        // one of them is required, refused at the parser in
+        // the standing forms (WS-39).
+        let has_sequence = option_value(&args, "--sequence").is_some();
+        let has_keep_last = option_value(&args, "--keep-last").is_some();
+        if has_sequence && has_keep_last {
+            let later = args
+                .options
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "--sequence" || name == "--keep-last")
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default();
+            let earlier = if later == "--sequence" {
+                "--keep-last"
+            } else {
+                "--sequence"
+            };
+            return Ok(parser_error(
+                sub_usage(&command),
+                "wayside prune",
+                format!("argument {later}: not allowed with argument {earlier}"),
+            )
+            .fail());
+        }
+        if !has_sequence && !has_keep_last {
+            return Ok(parser_error(
+                sub_usage(&command),
+                "wayside prune",
+                "one of the arguments --sequence --keep-last is required".to_string(),
+            )
+            .fail());
+        }
     }
     if store.is_none() {
         return Ok(parser_fail(
@@ -787,8 +840,8 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             let new_session = args.positionals[2].clone();
             let manifest = wayside::fork(&store, &session, sequence, &new_session)?;
             print_output(&format!(
-                "forked session {session} checkpoint {sequence} to session {} checkpoint 1\n",
-                manifest.session
+                "forked session {session} checkpoint {sequence} to session {} checkpoint {}\n",
+                manifest.session, manifest.sequence
             ))?;
         }
         "list" => {
@@ -833,6 +886,33 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 }
             }
             print_output(&text)?;
+        }
+        "prune" => {
+            let selection = match (
+                option_value(&args, "--sequence"),
+                option_value(&args, "--keep-last"),
+            ) {
+                (Some(text), None) => {
+                    wayside::PruneSelection::Sequence(sequence_arg(text)?)
+                }
+                (None, Some(text)) => wayside::PruneSelection::KeepLast(keep_last_arg(text)?),
+                _ => unreachable!("the parser settled exactly one selection form"),
+            };
+            let report = wayside::prune(&store, &session, selection)?;
+            let removed = if report.removed.is_empty() {
+                "none".to_string()
+            } else {
+                report
+                    .removed
+                    .iter()
+                    .map(|sequence| sequence.to_string())
+                    .collect::<Vec<String>>()
+                    .join(", ")
+            };
+            print_output(&format!(
+                "pruned session {} checkpoints {}\n",
+                report.session, removed
+            ))?;
         }
         "gc" => {
             let report = wayside::gc(&store, args.has_flag("--dry-run"))?;

@@ -121,3 +121,11 @@ pub struct GcReport {
     pub bytes_reclaimed: u64,
     pub foreign: Vec<String>,
 }
+
+/// The outcome of one prune (WS-39): the session pruned and
+/// the sequences removed, in sequence order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PruneReport {
+    pub session: String,
+    pub removed: Vec<i64>,
+}

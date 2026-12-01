@@ -19,12 +19,13 @@ use crate::helpers::{
 use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
-    DatabaseStanding, FileEntry, ForkRef, GcReport, Manifest, MemoryEntry,
+    DatabaseStanding, FileEntry, ForkRef, GcReport, Manifest, MemoryEntry, PruneReport,
 };
 use crate::store::{
-    check_session_links, create_checkpoints_dir, load_manifest, locked, locked_blobs, no_checkpoint,
-    now_isoformat, published_directory_sequences, published_sequences, read_verified,
-    read_verified_paths, require_session, sequence_slots, sessions_census, verify_payloads,
+    advance_mark, assign_sequence, check_session_links, create_checkpoints_dir, derived_sequence,
+    load_manifest, locked, locked_blobs, no_checkpoint, now_isoformat, published_sequences,
+    read_mark, read_verified, read_verified_paths, require_session, sequence_slots,
+    sessions_census, verify_payloads, write_mark,
 };
 use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, FORMAT_V3, MEMORY_FILE_NAME};
 use sha2::{Digest, Sha256};
@@ -439,35 +440,17 @@ fn checkpoint_inner(
         }
     }
     create_checkpoints_dir(store, session)?;
-    let sequences = published_sequences(store, session);
-    let directories = published_directory_sequences(store, session);
-    let sequence = match directories.last() {
-        Some(last) => last.checked_add(1).ok_or_else(|| {
-            Error::wayside(format!(
-                "session {session} stands at sequence {last} in the \
-                 store at {}, and no sequence past it can be \
-                 assigned, so the checkpoint is refused",
-                store.display()
-            ))
-        })?,
-        None => {
-            // No checkpoint stands as a directory yet, so the
-            // assignment takes the first slot carrying no counted
-            // entry at all, advancing past any damaged slots that
-            // predate the history of the session (WS-25).
-            let mut candidate = 1;
-            while sequences.contains(&candidate) {
-                candidate += 1;
-            }
-            candidate
-        }
-    };
+    // Assignment under the high-water mark of WS-39: the
+    // greater of the mark and the standing derivation, the
+    // mark advancing past the assigned value before
+    // publication.
+    let sequence = assign_sequence(store, session, "the checkpoint")?;
     // The v3 write of WS-29: where the call requests v3 or
     // the store stands initialized, the checkpoint is written
     // as wayside-checkpoint/3 with its payloads in the blob
     // store, and the standing write below never runs.
     if write_v3 {
-        return write_checkpoint_v3(
+        let manifest = write_checkpoint_v3(
             store,
             session,
             state_dir,
@@ -481,7 +464,11 @@ fn checkpoint_inner(
             &walked_directories,
             sequence,
             &options,
-        );
+        )?;
+        // The mark advances as the publication completes,
+        // under the lock this call still holds (WS-39).
+        advance_mark(store, session, sequence)?;
+        return Ok(manifest);
     }
     if !retain_bytes {
         // The walk retained nothing because the store stood
@@ -582,6 +569,9 @@ fn checkpoint_inner(
     }
     payloads.sort_by(|a, b| a.0.cmp(&b.0));
     publish(store, session, sequence, &manifest, &payloads, memory)?;
+    // The mark advances as the publication completes, under
+    // the lock this call still holds (WS-39).
+    advance_mark(store, session, sequence)?;
     Ok(manifest)
 }
 
@@ -2261,6 +2251,10 @@ pub fn fork(
         )));
     }
     create_checkpoints_dir(store, new_session)?;
+    // Fork assigns through the high-water mark of WS-39, in
+    // place of the literal first sequence it wrote before
+    // this amendment.
+    let assigned = assign_sequence(store, new_session, "the fork")?;
     // Fork follows the standing of the store it writes into
     // (WS-29): where the store stands initialized, or the
     // source is itself a /3 checkpoint, the fork is written
@@ -2287,7 +2281,7 @@ pub fn fork(
     }
     let mut forked = Manifest {
         session: new_session.to_string(),
-        sequence: 1,
+        sequence: assigned,
         created_at: now_isoformat(),
         forked_from: Some(ForkRef {
             session: source_session.to_string(),
@@ -2297,10 +2291,13 @@ pub fn fork(
     };
     if write_v3 {
         forked.format = FORMAT_V3.to_string();
-        publish_v3(store, new_session, 1, &forked)?;
+        publish_v3(store, new_session, assigned, &forked)?;
     } else {
-        publish(store, new_session, 1, &forked, &entries, &memory)?;
+        publish(store, new_session, assigned, &forked, &entries, &memory)?;
     }
+    // The mark advances as the publication completes, under
+    // the lock this call still holds (WS-39).
+    advance_mark(store, new_session, assigned)?;
     Ok(forked)
 }
 
@@ -2476,6 +2473,93 @@ pub fn gc(store: &Path, dry_run: bool) -> Result<GcReport> {
     }
     report.foreign.sort();
     Ok(report)
+}
+
+/// Which checkpoints a prune deletes (WS-39): exactly the
+/// one named sequence, or every counted checkpoint earlier
+/// than the newest named count.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PruneSelection {
+    Sequence(i64),
+    KeepLast(u64),
+}
+
+/// Delete counted checkpoints of one session by slot
+/// (WS-39). Takes the store lock alone, because prune touches
+/// no blob. Selection is by counted slot, so a damaged slot
+/// can be selected and deleted without its manifest being
+/// read. A selected slot standing as anything other than a
+/// directory refuses as corrupt before anything is deleted.
+/// The high-water mark is never lowered, and on a session
+/// carrying no mark the mark is written at the standing
+/// derivation before anything is deleted, so the first prune
+/// of a legacy store establishes the record ahead of the
+/// deletion.
+pub fn prune(store: &Path, session: &str, selection: PruneSelection) -> Result<PruneReport> {
+    validate_session_id(session)?;
+    if let PruneSelection::Sequence(sequence) = selection {
+        validate_sequence(sequence)?;
+    }
+    let _lock = locked(store)?;
+    check_session_links(store, session)?;
+    require_session(store, session)?;
+    if read_mark(store, session)?.is_none() {
+        let derived = derived_sequence(store, session, "the prune")?;
+        write_mark(store, session, derived as i128)?;
+    }
+    let counted = published_sequences(store, session);
+    let selected: Vec<i64> = match selection {
+        PruneSelection::Sequence(sequence) => {
+            if !counted.contains(&sequence) {
+                return Err(no_checkpoint(store, session, sequence));
+            }
+            vec![sequence]
+        }
+        PruneSelection::KeepLast(keep) => {
+            let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+            let drop_count = counted.len().saturating_sub(keep);
+            counted[..drop_count].to_vec()
+        }
+    };
+    // Every selected slot is judged before anything is
+    // deleted, so a refusal leaves the session untouched.
+    let slots = sequence_slots(store, session);
+    for sequence in &selected {
+        let stands_as_directory = slots
+            .iter()
+            .find(|(slot, _)| slot == sequence)
+            .map(|(_, stands)| *stands)
+            .unwrap_or(false);
+        if !stands_as_directory {
+            let path = crate::store::checkpoints_dir(store, session)
+                .join(crate::store::sequence_name(*sequence));
+            return Err(Error::Corrupt(format!(
+                "the store is corrupt, checkpoint {sequence} of session {session} \
+                 stands at {} as something other than a directory, so prune \
+                 will not remove it",
+                path.display()
+            )));
+        }
+    }
+    let write_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be written, {exc}",
+            store.display()
+        ))
+    };
+    for sequence in &selected {
+        let path = crate::store::checkpoints_dir(store, session)
+            .join(crate::store::sequence_name(*sequence));
+        fs::remove_dir_all(&path).map_err(write_err)?;
+    }
+    if !selected.is_empty() {
+        crate::store::sync_dir(&crate::store::checkpoints_dir(store, session))
+            .map_err(write_err)?;
+    }
+    Ok(PruneReport {
+        session: session.to_string(),
+        removed: selected,
+    })
 }
 
 /// Return sequence and created_at for each published
