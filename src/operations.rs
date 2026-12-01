@@ -2478,7 +2478,9 @@ pub fn gc(store: &Path, dry_run: bool) -> Result<GcReport> {
 /// than the newest named count.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PruneSelection {
+    /// Delete exactly the named sequence.
     Sequence(i64),
+    /// Delete every counted checkpoint earlier than the newest named count.
     KeepLast(u64),
 }
 

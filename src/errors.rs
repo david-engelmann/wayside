@@ -24,6 +24,7 @@ pub enum Error {
 }
 
 impl Error {
+/// The process exit code the CLI reports for this error, 1 for the base error and 2 for every other variant.
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::Wayside(_) => 1,
@@ -31,6 +32,7 @@ impl Error {
         }
     }
 
+/// The message text the error carries.
     pub fn message(&self) -> &str {
         match self {
             Error::Wayside(message)
@@ -54,6 +56,7 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The result form every wayside operation returns.
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// The payloads of one verified checkpoint: the recorded files
