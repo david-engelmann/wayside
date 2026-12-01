@@ -1,6 +1,9 @@
 //! The renderer, a manifest written out in its recorded byte form.
 
-use crate::model::{DatabaseEntry, Manifest};
+use crate::model::{
+    CheckpointInfo, Comparison, DatabaseEntry, DatabaseStanding, GcReport, Manifest, PruneReport,
+    SessionInfo,
+};
 use crate::{FORMAT_NAME, FORMAT_V2, FORMAT_V3};
 use std::collections::BTreeMap;
 
@@ -188,12 +191,362 @@ fn render_directories_array(directories: &[String], level: usize, out: &mut Stri
 /// colon separator, with the value rendered by the caller,
 /// the shape every field of render_manifest shares.
 fn render_field(key: &str, render: impl FnOnce(&mut String)) -> String {
+    render_field_at(1, key, render)
+}
+
+fn render_field_at(level: usize, key: &str, render: impl FnOnce(&mut String)) -> String {
     let mut field = String::new();
-    write_indent(&mut field, 1);
+    write_indent(&mut field, level);
     escape_json_string(key, &mut field);
     field.push_str(": ");
     render(&mut field);
     field
+}
+
+/// Join fields into one JSON object in the manifest
+/// renderer's shape: sorted keys, two space indent, no
+/// trailing newline (WS-42).
+fn render_object(fields: Vec<String>) -> String {
+    let mut out = String::new();
+    out.push_str("{\n");
+    out.push_str(&fields.join(",\n"));
+    out.push_str("\n}");
+    out
+}
+
+fn render_string_array(values: &[String], level: usize, out: &mut String) {
+    render_directories_array(values, level, out);
+}
+
+fn render_int_array(values: &[i64], level: usize, out: &mut String) {
+    if values.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    let count = values.len();
+    for (index, value) in values.iter().enumerate() {
+        write_indent(out, level + 1);
+        out.push_str(&value.to_string());
+        if index + 1 < count {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    write_indent(out, level);
+    out.push(']');
+}
+
+/// The word a standing carries in a --json document (WS-42).
+fn standing_word(standing: &DatabaseStanding) -> &'static str {
+    match standing {
+        DatabaseStanding::Equal => "equal",
+        DatabaseStanding::Different => "different",
+        DatabaseStanding::OnlyFirst => "only_first",
+        DatabaseStanding::OnlySecond => "only_second",
+    }
+}
+
+/// Render one standings array of a comparison document: one
+/// object per entry carrying its name under `key_name` and
+/// its standing as a word.
+fn render_standings_array(
+    entries: &[(&str, &DatabaseStanding)],
+    key_name: &str,
+    level: usize,
+    out: &mut String,
+) {
+    if entries.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    let count = entries.len();
+    for (index, (name, standing)) in entries.iter().enumerate() {
+        write_indent(out, level + 1);
+        out.push_str("{\n");
+        let fields = vec![
+            render_field_at(level + 2, key_name, |field| {
+                escape_json_string(name, field);
+            }),
+            render_field_at(level + 2, "standing", |field| {
+                escape_json_string(standing_word(standing), field);
+            }),
+        ];
+        out.push_str(&fields.join(",\n"));
+        out.push('\n');
+        write_indent(out, level + 1);
+        out.push('}');
+        if index + 1 < count {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    write_indent(out, level);
+    out.push(']');
+}
+
+/// The --json document of a checkpoint result (WS-42): the
+/// facts of the result line, the session and the sequence.
+pub fn render_checkpoint_json(session: &str, sequence: i64) -> String {
+    render_object(vec![
+        render_field("sequence", |field| {
+            field.push_str(&sequence.to_string());
+        }),
+        render_field("session", |field| {
+            escape_json_string(session, field);
+        }),
+    ])
+}
+
+/// The --json document of a restore or rewind result
+/// (WS-42): the session, the sequence, and the target.
+pub fn render_restore_json(session: &str, sequence: i64, target: &str) -> String {
+    render_object(vec![
+        render_field("sequence", |field| {
+            field.push_str(&sequence.to_string());
+        }),
+        render_field("session", |field| {
+            escape_json_string(session, field);
+        }),
+        render_field("target", |field| {
+            escape_json_string(target, field);
+        }),
+    ])
+}
+
+/// The --json document of a fork result (WS-42): the source
+/// session and sequence and the new session and its assigned
+/// sequence.
+pub fn render_fork_json(
+    session: &str,
+    sequence: i64,
+    new_session: &str,
+    new_sequence: i64,
+) -> String {
+    render_object(vec![
+        render_field("new_sequence", |field| {
+            field.push_str(&new_sequence.to_string());
+        }),
+        render_field("new_session", |field| {
+            escape_json_string(new_session, field);
+        }),
+        render_field("sequence", |field| {
+            field.push_str(&sequence.to_string());
+        }),
+        render_field("session", |field| {
+            escape_json_string(session, field);
+        }),
+    ])
+}
+
+/// The --json document of a verify result (WS-42).
+pub fn render_verify_json(session: &str, sequence: i64) -> String {
+    render_object(vec![
+        render_field("sequence", |field| {
+            field.push_str(&sequence.to_string());
+        }),
+        render_field("session", |field| {
+            escape_json_string(session, field);
+        }),
+        render_field("verified", |field| {
+            field.push_str("true");
+        }),
+    ])
+}
+
+/// The --json document of a list result (WS-42): an array of
+/// the checkpoints, each carrying its sequence and its
+/// creation time.
+pub fn render_list_json(entries: &[CheckpointInfo]) -> String {
+    if entries.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::new();
+    out.push_str("[\n");
+    let count = entries.len();
+    for (index, entry) in entries.iter().enumerate() {
+        write_indent(&mut out, 1);
+        out.push_str("{\n");
+        let fields = vec![
+            render_field_at(2, "created_at", |field| {
+                escape_json_string(&entry.created_at, field);
+            }),
+            render_field_at(2, "sequence", |field| {
+                field.push_str(&entry.sequence.to_string());
+            }),
+        ];
+        out.push_str(&fields.join(",\n"));
+        out.push('\n');
+        write_indent(&mut out, 1);
+        out.push('}');
+        if index + 1 < count {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push(']');
+    out
+}
+
+/// The --json document of a sessions result (WS-42): an
+/// array of the sessions, each carrying its name, its
+/// checkpoint count, and its newest counted sequence where
+/// one stands.
+pub fn render_sessions_json(sessions: &[SessionInfo]) -> String {
+    if sessions.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::new();
+    out.push_str("[\n");
+    let count = sessions.len();
+    for (index, info) in sessions.iter().enumerate() {
+        write_indent(&mut out, 1);
+        out.push_str("{\n");
+        let mut fields = vec![render_field_at(2, "checkpoints", |field| {
+            field.push_str(&info.count.to_string());
+        })];
+        if let Some(newest) = info.newest {
+            fields.push(render_field_at(2, "newest", |field| {
+                field.push_str(&newest.to_string());
+            }));
+        }
+        fields.push(render_field_at(2, "session", |field| {
+            escape_json_string(&info.name, field);
+        }));
+        out.push_str(&fields.join(",\n"));
+        out.push('\n');
+        write_indent(&mut out, 1);
+        out.push('}');
+        if index + 1 < count {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push(']');
+    out
+}
+
+/// The --json document of a gc result (WS-42): the five
+/// counts of the summary line and the foreign paths.
+pub fn render_gc_json(report: &GcReport) -> String {
+    render_object(vec![
+        render_field("bytes_reclaimed", |field| {
+            field.push_str(&report.bytes_reclaimed.to_string());
+        }),
+        render_field("examined", |field| {
+            field.push_str(&report.examined.to_string());
+        }),
+        render_field("foreign", |field| {
+            render_string_array(&report.foreign, 1, field);
+        }),
+        render_field("kept", |field| {
+            field.push_str(&report.kept.to_string());
+        }),
+        render_field("removed", |field| {
+            field.push_str(&report.removed.to_string());
+        }),
+        render_field("staging_removed", |field| {
+            field.push_str(&report.staging_removed.to_string());
+        }),
+    ])
+}
+
+/// The --json document of a prune result (WS-42): the
+/// session and the sequences removed.
+pub fn render_prune_json(report: &PruneReport) -> String {
+    render_object(vec![
+        render_field("removed", |field| {
+            render_int_array(&report.removed, 1, field);
+        }),
+        render_field("session", |field| {
+            escape_json_string(&report.session, field);
+        }),
+    ])
+}
+
+/// The --json document of a compare result (WS-42): both
+/// sessions and both sequences and one array per reported
+/// section, each entry carrying its path or key and its
+/// standing as a word, with memory as one object carrying
+/// its standing.
+pub fn render_compare_json(comparison: &Comparison) -> String {
+    let mut fields = Vec::new();
+    fields.push(render_field("databases", |field| {
+        render_standings_array(
+            &comparison
+                .databases
+                .iter()
+                .map(|entry| (entry.path.as_str(), &entry.standing))
+                .collect::<Vec<_>>(),
+            "path",
+            1,
+            field,
+        );
+    }));
+    if comparison.memory.is_some() {
+        fields.push(render_field("directories", |field| {
+            render_standings_array(
+                &comparison
+                    .directories
+                    .iter()
+                    .map(|entry| (entry.path.as_str(), &entry.standing))
+                    .collect::<Vec<_>>(),
+                "path",
+                1,
+                field,
+            );
+        }));
+        fields.push(render_field("env", |field| {
+            render_standings_array(
+                &comparison
+                    .env
+                    .iter()
+                    .map(|entry| (entry.key.as_str(), &entry.standing))
+                    .collect::<Vec<_>>(),
+                "key",
+                1,
+                field,
+            );
+        }));
+        fields.push(render_field("files", |field| {
+            render_standings_array(
+                &comparison
+                    .files
+                    .iter()
+                    .map(|entry| (entry.path.as_str(), &entry.standing))
+                    .collect::<Vec<_>>(),
+                "path",
+                1,
+                field,
+            );
+        }));
+    }
+    fields.push(render_field("first", |field| {
+        field.push_str(&comparison.first.to_string());
+    }));
+    if let Some(memory) = &comparison.memory {
+        fields.push(render_field("memory", |field| {
+            field.push_str("{\n");
+            let inner = vec![render_field_at(2, "standing", |inner_field| {
+                escape_json_string(standing_word(&memory.standing), inner_field);
+            })];
+            field.push_str(&inner.join(",\n"));
+            field.push('\n');
+            write_indent(field, 1);
+            field.push('}');
+        }));
+    }
+    fields.push(render_field("second", |field| {
+        field.push_str(&comparison.second.to_string());
+    }));
+    fields.push(render_field("second_session", |field| {
+        escape_json_string(&comparison.second_session, field);
+    }));
+    fields.push(render_field("session", |field| {
+        escape_json_string(&comparison.session, field);
+    }));
+    render_object(fields)
 }
 
 /// The format a manifest's content names (WS-A72): /1 when

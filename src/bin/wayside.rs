@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use wayside::Error;
 
-const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...";
+const MAIN_USAGE: &str = "usage: wayside [-h] [--version] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...";
 const COMMANDS: [&str; 11] = [
     "checkpoint",
     "restore",
@@ -35,7 +35,7 @@ const COMMANDS: [&str; 11] = [
     "sessions",
 ];
 
-const MAIN_HELP: &str = "usage: wayside [-h] --store STORE
+const MAIN_HELP: &str = "usage: wayside [-h] [--version] --store STORE
                {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...
 
 Checkpoint the working state of an agent session so it can be resumed, forked,
@@ -57,65 +57,67 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
+  --version             show program's version number and exit
   --store STORE         the store root directory, created by the first
-                        checkpoint";
+                        checkpoint, falling back to the WAYSIDE_STORE
+                        environment variable when the option is not named";
 
 fn sub_usage(command: &str) -> &'static str {
     match command {
         "checkpoint" => {
-            "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          [--from-env-file PATH] [--resume] [--v3]\n                          [--ignore PATH] [--note TEXT]\n                          [--lease-epoch EPOCH] session"
+            "usage: wayside checkpoint [-h] --state STATE [--memory MEMORY]\n                          [--env KEY=VALUE] [--database PATH]\n                          [--from-env-file PATH] [--resume] [--v3]\n                          [--ignore PATH] [--note TEXT]\n                          [--lease-epoch EPOCH] [--json] session"
         }
         "restore" => {
-            "usage: wayside restore [-h] --target TARGET [--overwrite]\n                       [--preserve PATH] [--env-out PATH]\n                       [--memory-out PATH] session sequence"
+            "usage: wayside restore [-h] --target TARGET [--overwrite]\n                       [--preserve PATH] [--env-out PATH]\n                       [--memory-out PATH] [--json] session sequence"
         }
         "rewind" => {
-            "usage: wayside rewind [-h] --target TARGET [--overwrite]\n                      [--preserve PATH] [--env-out PATH]\n                      [--memory-out PATH] session sequence"
+            "usage: wayside rewind [-h] --target TARGET [--overwrite]\n                      [--preserve PATH] [--env-out PATH]\n                      [--memory-out PATH] [--json] session sequence"
         }
-        "fork" => "usage: wayside fork [-h] session sequence new_session",
-        "list" => "usage: wayside list [-h] session",
-        "verify" => "usage: wayside verify [-h] [--strict] session sequence",
-        "compare" => "usage: wayside compare [-h] [--full] session first second",
-        "gc" => "usage: wayside gc [-h] [--dry-run]",
-        "prune" => "usage: wayside prune [-h] [--sequence SEQUENCE] [--keep-last N] session",
-        "sessions" => "usage: wayside sessions [-h]",
-        _ => "usage: wayside show [-h] session sequence",
+        "fork" => "usage: wayside fork [-h] [--json] session sequence new_session",
+        "list" => "usage: wayside list [-h] [--json] session",
+        "verify" => "usage: wayside verify [-h] [--strict] [--json] session sequence",
+        "compare" => "usage: wayside compare [-h] [--full] [--json] session first second",
+        "gc" => "usage: wayside gc [-h] [--dry-run] [--json]",
+        "prune" => "usage: wayside prune [-h] [--sequence SEQUENCE] [--keep-last N] [--json] session",
+        "sessions" => "usage: wayside sessions [-h] [--json]",
+        _ => "usage: wayside show [-h] [--json] session sequence",
     }
 }
 
 fn sub_help(command: &str) -> String {
     let body = match command {
         "checkpoint" => {
-            "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable\n  --from-env-file PATH\n                   read env pairs from a file holding one pair per line,\n                   with comment lines and blank lines aside\n  --resume         ingest a standing wayside.env and wayside.memory in\n                   the state directory as the env pairs and the memory\n                   document\n  --v3             record the checkpoint as wayside-checkpoint/3 in the\n                   content-addressed blob store, as a store initialized\n                   for /3 already records every checkpoint\n  --ignore PATH    leave the entry at PATH and everything below it out\n                   of the checkpoint, composing with the state\n                   directory's .waysideignore, repeatable\n  --note TEXT      record a note of at most 512 characters in the\n                   checkpoint, recording it as /3\n  --lease-epoch EPOCH\n                   record a dibs lease epoch in the checkpoint,\n                   recording it as /3"
+            "positional arguments:\n  session\n\noptions:\n  -h, --help       show this help message and exit\n  --state STATE    the state directory to record\n  --memory MEMORY  a file holding the memory document to record, empty when\n                   omitted\n  --env KEY=VALUE  an env pair to declare, repeatable\n  --database PATH  declare a database bundle rooted at PATH inside the\n                   state directory, captured with its standing -wal and\n                   -journal companions, repeatable\n  --from-env-file PATH\n                   read env pairs from a file holding one pair per line,\n                   with comment lines and blank lines aside\n  --resume         ingest a standing wayside.env and wayside.memory in\n                   the state directory as the env pairs and the memory\n                   document\n  --v3             record the checkpoint as wayside-checkpoint/3 in the\n                   content-addressed blob store, as a store initialized\n                   for /3 already records every checkpoint\n  --ignore PATH    leave the entry at PATH and everything below it out\n                   of the checkpoint, composing with the state\n                   directory's .waysideignore, repeatable\n  --note TEXT      record a note of at most 512 characters in the\n                   checkpoint, recording it as /3\n  --lease-epoch EPOCH\n                   record a dibs lease epoch in the checkpoint,\n                   recording it as /3\n  --json           print the result as a JSON document"
         }
         "verify" => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --strict     recompute and check every database bundle digest"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --strict     recompute and check every database bundle digest\n  --json       print the result as a JSON document"
         }
         "compare" => {
-            "positional arguments:\n  session\n  first\n  second\n\n  Two targets may stand in place of the three positionals, each\n  a session and a sequence joined by a colon, to compare across\n  sessions.\n\noptions:\n  -h, --help   show this help message and exit\n  --full       also compare the recorded files and env and memory\n                   and directories of the two checkpoints"
+            "positional arguments:\n  session\n  first\n  second\n\n  Two targets may stand in place of the three positionals, each\n  a session and a sequence joined by a colon, to compare across\n  sessions.\n\noptions:\n  -h, --help   show this help message and exit\n  --full       also compare the recorded files and env and memory\n                   and directories of the two checkpoints\n  --json       print the result as a JSON document"
         }
         "restore" => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree\n  --json           print the result as a JSON document"
         }
         "rewind" => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree\n  --json           print the result as a JSON document"
         }
         "fork" => {
-            "positional arguments:\n  session\n  sequence\n  new_session\n\noptions:\n  -h, --help   show this help message and exit"
+            "positional arguments:\n  session\n  sequence\n  new_session\n\noptions:\n  -h, --help   show this help message and exit\n  --json       print the result as a JSON document"
         }
         "list" => {
-            "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit"
+            "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit\n  --json       print the result as a JSON document"
         }
         "gc" => {
-            "options:\n  -h, --help   show this help message and exit\n  --dry-run    report what the sweep would collect and delete nothing"
+            "options:\n  -h, --help   show this help message and exit\n  --dry-run    report what the sweep would collect and delete nothing\n  --json       print the result as a JSON document"
         }
         "prune" => {
-            "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit\n  --sequence SEQUENCE\n                   delete exactly the checkpoint of this sequence\n  --keep-last N\n                   keep the N newest counted checkpoints and delete\n                   every earlier counted one"
+            "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit\n  --sequence SEQUENCE\n                   delete exactly the checkpoint of this sequence\n  --keep-last N\n                   keep the N newest counted checkpoints and delete\n                   every earlier counted one\n  --json       print the result as a JSON document"
         }
         "sessions" => {
-            "options:\n  -h, --help   show this help message and exit"
+            "options:\n  -h, --help   show this help message and exit\n  --json       print the result as a JSON document"
         }
         _ => {
-            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit"
+            "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --json       print the result as a JSON document"
         }
     };
     format!("{}\n\n{body}", sub_usage(command))
@@ -620,7 +622,24 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 Some(pos) => (&token[..pos], Some(token[pos + 1..].to_string())),
                 None => (&token[..], None),
             };
-            match resolve_long(name, &["--store", "--help"]) {
+            match resolve_long(name, &["--store", "--help", "--version"]) {
+                Ok(Some("--version")) => {
+                    // The version flag takes no argument and
+                    // needs neither the store nor a command
+                    // (WS-42).
+                    if let Some(value) = &inline_value {
+                        return Ok(parser_fail(
+                            MAIN_USAGE,
+                            "wayside",
+                            &format!(
+                                "argument --version: ignored explicit argument {}",
+                                wayside::py_repr(value)
+                            ),
+                        ));
+                    }
+                    print_output(&format!("wayside {}\n", env!("CARGO_PKG_VERSION")))?;
+                    return Ok(ExitCode::from(0));
+                }
                 Ok(Some("--help")) => {
                     // A help flag carrying an inline value is
                     // refused, as the reference parser refuses
@@ -674,9 +693,15 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         rest = argv[index + 1..].to_vec();
         break;
     }
+    // The store option falls back to the WAYSIDE_STORE
+    // environment variable, an empty value counting as unset
+    // (WS-42).
+    let env_store: Option<String> = std::env::var("WAYSIDE_STORE")
+        .ok()
+        .filter(|value| !value.is_empty());
     let Some(command) = command else {
         let mut missing = Vec::new();
-        if store.is_none() {
+        if store.is_none() && env_store.is_none() {
             missing.push("--store");
         }
         missing.push("command");
@@ -731,30 +756,30 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 "--note",
                 "--lease-epoch",
             ],
-            &["--resume", "--v3"],
+            &["--resume", "--v3", "--json"],
             1,
         ),
         "restore" | "rewind" => parse_sub(
             &command,
             &rest,
             &["--target", "--preserve", "--env-out", "--memory-out"],
-            &["--overwrite"],
+            &["--overwrite", "--json"],
             2,
         ),
-        "fork" => parse_sub(&command, &rest, &[], &[], 3),
-        "list" => parse_sub(&command, &rest, &[], &[], 1),
-        "verify" => parse_sub(&command, &rest, &[], &["--strict"], 2),
+        "fork" => parse_sub(&command, &rest, &[], &["--json"], 3),
+        "list" => parse_sub(&command, &rest, &[], &["--json"], 1),
+        "verify" => parse_sub(&command, &rest, &[], &["--strict", "--json"], 2),
         "compare" => parse_sub(
             &command,
             &rest,
             &[],
-            &["--full"],
+            &["--full", "--json"],
             if compare_colon { 2 } else { 3 },
         ),
-        "gc" => parse_sub(&command, &rest, &[], &["--dry-run"], 0),
-        "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &[], 1),
-        "sessions" => parse_sub(&command, &rest, &[], &[], 0),
-        _ => parse_sub(&command, &rest, &[], &[], 2),
+        "gc" => parse_sub(&command, &rest, &[], &["--dry-run", "--json"], 0),
+        "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &["--json"], 1),
+        "sessions" => parse_sub(&command, &rest, &[], &["--json"], 0),
+        _ => parse_sub(&command, &rest, &[], &["--json"], 2),
     };
     let args = match parsed {
         Ok(args) => args,
@@ -820,14 +845,16 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             .fail());
         }
     }
-    if store.is_none() {
-        return Ok(parser_fail(
-            MAIN_USAGE,
-            "wayside",
-            "the following arguments are required: --store",
-        ));
-    }
-    let store = PathBuf::from(store.unwrap());
+    let store = match store.or(env_store) {
+        Some(store) => PathBuf::from(store),
+        None => {
+            return Ok(parser_fail(
+                MAIN_USAGE,
+                "wayside",
+                "the following arguments are required: --store or WAYSIDE_STORE",
+            ));
+        }
+    };
     extras.extend(args.extras.iter().cloned());
     if !extras.is_empty() {
         return Ok(parser_fail(
@@ -886,44 +913,82 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 sources,
                 options,
             )?;
-            print_output(&format!(
-                "session {} checkpoint {}\n",
-                manifest.session, manifest.sequence
-            ))?;
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_checkpoint_json(&manifest.session, manifest.sequence)
+                ))?;
+            } else {
+                print_output(&format!(
+                    "session {} checkpoint {}\n",
+                    manifest.session, manifest.sequence
+                ))?;
+            }
         }
         "restore" => {
             let sequence = sequence_arg(&args.positionals[1])?;
             let target = option_value(&args, "--target").unwrap();
             let options = restore_options(&args);
             wayside::restore_with_options(&store, &session, sequence, Path::new(target), &options)?;
-            print_output(&format!(
-                "restored session {session} checkpoint {sequence} to {target}\n"
-            ))?;
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_restore_json(&session, sequence, target)
+                ))?;
+            } else {
+                print_output(&format!(
+                    "restored session {session} checkpoint {sequence} to {target}\n"
+                ))?;
+            }
         }
         "rewind" => {
             let sequence = sequence_arg(&args.positionals[1])?;
             let target = option_value(&args, "--target").unwrap();
             let options = restore_options(&args);
             wayside::rewind_with_options(&store, &session, sequence, Path::new(target), &options)?;
-            print_output(&format!(
-                "rewound session {session} to checkpoint {sequence} at {target}\n"
-            ))?;
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_restore_json(&session, sequence, target)
+                ))?;
+            } else {
+                print_output(&format!(
+                    "rewound session {session} to checkpoint {sequence} at {target}\n"
+                ))?;
+            }
         }
         "fork" => {
             let sequence = sequence_arg(&args.positionals[1])?;
             let new_session = args.positionals[2].clone();
             let manifest = wayside::fork(&store, &session, sequence, &new_session)?;
-            print_output(&format!(
-                "forked session {session} checkpoint {sequence} to session {} checkpoint {}\n",
-                manifest.session, manifest.sequence
-            ))?;
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_fork_json(
+                        &session,
+                        sequence,
+                        &manifest.session,
+                        manifest.sequence
+                    )
+                ))?;
+            } else {
+                print_output(&format!(
+                    "forked session {session} checkpoint {sequence} to session {} checkpoint {}\n",
+                    manifest.session, manifest.sequence
+                ))?;
+            }
         }
         "list" => {
-            let mut text = String::new();
-            for entry in wayside::list_checkpoints(&store, &session)? {
-                text.push_str(&format!("{} {}\n", entry.sequence, entry.created_at));
+            let entries = wayside::list_checkpoints(&store, &session)?;
+            if args.has_flag("--json") {
+                print_output(&format!("{}\n", wayside::render_list_json(&entries)))?;
+            } else {
+                let mut text = String::new();
+                for entry in &entries {
+                    text.push_str(&format!("{} {}\n", entry.sequence, entry.created_at));
+                }
+                print_output(&text)?;
             }
-            print_output(&text)?;
         }
         "verify" => {
             let sequence = sequence_arg(&args.positionals[1])?;
@@ -932,9 +997,16 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             } else {
                 wayside::verify_checkpoint(&store, &session, sequence)?;
             }
-            print_output(&format!(
-                "verified session {session} checkpoint {sequence}\n"
-            ))?;
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_verify_json(&session, sequence)
+                ))?;
+            } else {
+                print_output(&format!(
+                    "verified session {session} checkpoint {sequence}\n"
+                ))?;
+            }
         }
         "compare" => {
             let full = args.has_flag("--full");
@@ -968,6 +1040,13 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                     format!("checkpoint {second}"),
                 )
             };
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_compare_json(&comparison)
+                ))?;
+                return Ok(ExitCode::from(0));
+            }
             let mut text = String::new();
             if full {
                 for entry in &comparison.files {
@@ -1023,16 +1102,24 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             print_output(&text)?;
         }
         "sessions" => {
-            let mut text = String::new();
-            for info in wayside::list_sessions(&store)? {
-                match info.newest {
-                    Some(newest) => {
-                        text.push_str(&format!("{} {} {}\n", info.name, info.count, newest))
+            let sessions = wayside::list_sessions(&store)?;
+            if args.has_flag("--json") {
+                print_output(&format!(
+                    "{}\n",
+                    wayside::render_sessions_json(&sessions)
+                ))?;
+            } else {
+                let mut text = String::new();
+                for info in &sessions {
+                    match info.newest {
+                        Some(newest) => {
+                            text.push_str(&format!("{} {} {}\n", info.name, info.count, newest))
+                        }
+                        None => text.push_str(&format!("{} 0\n", info.name)),
                     }
-                    None => text.push_str(&format!("{} 0\n", info.name)),
                 }
+                print_output(&text)?;
             }
-            print_output(&text)?;
         }
         "prune" => {
             let selection = match (
@@ -1046,6 +1133,10 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 _ => unreachable!("the parser settled exactly one selection form"),
             };
             let report = wayside::prune(&store, &session, selection)?;
+            if args.has_flag("--json") {
+                print_output(&format!("{}\n", wayside::render_prune_json(&report)))?;
+                return Ok(ExitCode::from(0));
+            }
             let removed = if report.removed.is_empty() {
                 "none".to_string()
             } else {
@@ -1063,6 +1154,10 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         }
         "gc" => {
             let report = wayside::gc(&store, args.has_flag("--dry-run"))?;
+            if args.has_flag("--json") {
+                print_output(&format!("{}\n", wayside::render_gc_json(&report)))?;
+                return Ok(ExitCode::from(0));
+            }
             let mut text = String::new();
             for path in &report.foreign {
                 text.push_str(&format!("foreign {path} stands untouched\n"));

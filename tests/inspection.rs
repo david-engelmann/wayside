@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use wayside::{
     checkpoint_with_options, compare_checkpoints, compare_checkpoints_full, compare_sessions,
@@ -13,7 +14,7 @@ use wayside::{
 };
 mod common;
 
-use common::{declare, make_state, run_cli};
+use common::{declare, make_state, run_cli, sha256_hex};
 
 fn temp_dir(tag: &str) -> PathBuf {
     common::temp_dir("wayside-inspection", tag)
@@ -232,6 +233,240 @@ fn compare_full_executable_flag_counts_only_between_v3_records() {
         both_v3.files[0].standing,
         DatabaseStanding::Different,
         "the flag moves the standing where both sides are /3"
+    );
+}
+
+struct RawOutput {
+    status: i32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run the CLI with no --store named, the WAYSIDE_STORE
+/// variable set to the given value where one is given and
+/// removed where none is, for the fallback pins.
+fn run_raw(args: &[&str], env_store: Option<&str>) -> RawOutput {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wayside"));
+    command.args(args).env_remove("WAYSIDE_STORE");
+    if let Some(value) = env_store {
+        command.env("WAYSIDE_STORE", value);
+    }
+    let output = command.output().unwrap();
+    RawOutput {
+        status: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn parse_json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|error| {
+        panic!("the --json output does not parse: {error}\n{text}")
+    })
+}
+
+#[test]
+fn json_documents_carry_the_facts_of_the_text_output() {
+    let base = temp_dir("json-documents");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let state_text = state.to_str().unwrap().to_string();
+    let out = run_cli(
+        &store,
+        &["checkpoint", "alpha", "--state", &state_text, "--json"],
+    );
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["session"], "alpha");
+    assert_eq!(doc["sequence"], 1);
+    let out = run_cli(
+        &store,
+        &["checkpoint", "alpha", "--state", &state_text],
+    );
+    assert_eq!(out.stdout, "session alpha checkpoint 2\n");
+
+    let text_list = run_cli(&store, &["list", "alpha"]);
+    let json_list = run_cli(&store, &["list", "alpha", "--json"]);
+    assert_eq!(json_list.status, 0, "stderr: {}", json_list.stderr);
+    let doc = parse_json(&json_list.stdout);
+    let entries = doc.as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    let text_lines: Vec<&str> = text_list.stdout.lines().collect();
+    for (index, entry) in entries.iter().enumerate() {
+        let parts: Vec<&str> = text_lines[index].splitn(2, ' ').collect();
+        assert_eq!(entry["sequence"].as_i64().unwrap(), parts[0].parse::<i64>().unwrap());
+        assert_eq!(entry["created_at"], parts[1]);
+    }
+
+    let text_show = run_cli(&store, &["show", "alpha", "1"]);
+    let json_show = run_cli(&store, &["show", "alpha", "1", "--json"]);
+    assert_eq!(
+        json_show.stdout, text_show.stdout,
+        "show under --json prints the manifest document itself"
+    );
+
+    let out = run_cli(&store, &["verify", "alpha", "1", "--json"]);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["session"], "alpha");
+    assert_eq!(doc["sequence"], 1);
+    assert_eq!(doc["verified"], true);
+
+    let target = base.join("target");
+    let target_text = target.to_str().unwrap().to_string();
+    let out = run_cli(
+        &store,
+        &["restore", "alpha", "1", "--target", &target_text, "--json"],
+    );
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["session"], "alpha");
+    assert_eq!(doc["sequence"], 1);
+    assert_eq!(doc["target"], target_text);
+
+    let target_two = base.join("target-two");
+    let target_two_text = target_two.to_str().unwrap().to_string();
+    let out = run_cli(
+        &store,
+        &["rewind", "alpha", "1", "--target", &target_two_text, "--json"],
+    );
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["sequence"], 1);
+    assert_eq!(doc["target"], target_two_text);
+
+    let out = run_cli(&store, &["fork", "alpha", "1", "beta", "--json"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["session"], "alpha");
+    assert_eq!(doc["sequence"], 1);
+    assert_eq!(doc["new_session"], "beta");
+    assert_eq!(doc["new_sequence"], 1);
+
+    let out = run_cli(&store, &["sessions", "--json"]);
+    let doc = parse_json(&out.stdout);
+    let sessions = doc.as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert_eq!(sessions[0]["session"], "alpha");
+    assert_eq!(sessions[0]["checkpoints"], 2);
+    assert_eq!(sessions[0]["newest"], 2);
+    assert_eq!(sessions[1]["session"], "beta");
+    assert_eq!(sessions[1]["checkpoints"], 1);
+
+    let out = run_cli(&store, &["prune", "alpha", "--sequence", "2", "--json"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["session"], "alpha");
+    assert_eq!(doc["removed"], serde_json::json!([2]));
+}
+
+#[test]
+fn json_compare_and_gc_documents() {
+    let base = temp_dir("json-compare-gc");
+    let store = base.join("store");
+    let env = env_of(&[("K", "V")]);
+    let databases = declare(&["data.db"]);
+    let state_one = make_state(
+        &base.join("state-one"),
+        &[("data.db", b"one"), ("plain.txt", b"plain one")],
+    );
+    checkpoint_full(&store, "alpha", &state_one, &env, b"mem-one", &databases, true);
+    let state_two = make_state(
+        &base.join("state-two"),
+        &[("data.db", b"two"), ("plain.txt", b"plain two")],
+    );
+    checkpoint_full(&store, "alpha", &state_two, &env, b"mem-two", &databases, true);
+    let out = run_cli(&store, &["compare", "alpha", "1", "2", "--json"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["session"], "alpha");
+    assert_eq!(doc["second_session"], "alpha");
+    assert_eq!(doc["first"], 1);
+    assert_eq!(doc["second"], 2);
+    assert_eq!(doc["databases"][0]["path"], "data.db");
+    assert_eq!(doc["databases"][0]["standing"], "different");
+    assert!(
+        doc.get("files").is_none(),
+        "the plain document carries no full sections"
+    );
+    let out = run_cli(&store, &["compare", "--full", "alpha", "1", "2", "--json"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["files"][0]["path"], "plain.txt");
+    assert_eq!(doc["files"][0]["standing"], "different");
+    assert_eq!(doc["env"][0]["key"], "K");
+    assert_eq!(doc["env"][0]["standing"], "equal");
+    assert_eq!(doc["memory"]["standing"], "different");
+    assert_eq!(doc["directories"], serde_json::json!([]));
+
+    // An orphan blob for the sweep to report on.
+    let orphan = b"orphan-content";
+    let sha = sha256_hex(orphan);
+    let blob = store
+        .join("blobs")
+        .join(&sha[..2])
+        .join(&sha[2..]);
+    fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, orphan).unwrap();
+    let out = run_cli(&store, &["gc", "--json"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    let doc = parse_json(&out.stdout);
+    assert_eq!(doc["removed"], 1);
+    assert_eq!(doc["bytes_reclaimed"], orphan.len() as u64);
+    assert_eq!(doc["foreign"], serde_json::json!([]));
+    assert!(!blob.exists(), "the sweep ran under --json as it does in text");
+}
+
+#[test]
+fn version_prints_the_manifest_version_with_no_store() {
+    let manifest_text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let version = manifest_text
+        .lines()
+        .find(|line| line.starts_with("version = "))
+        .and_then(|line| line.split('"').nth(1))
+        .expect("the package manifest carries a version");
+    let out = run_raw(&["--version"], None);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, format!("wayside {version}\n"));
+    let out = run_raw(&["--version=1.0"], None);
+    assert_ne!(out.status, 0, "an inline value on --version refuses");
+}
+
+#[test]
+fn store_fallback_precedence() {
+    let base = temp_dir("store-fallback");
+    let store_a = base.join("store-a");
+    let store_b = base.join("store-b");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint_full(&store_a, "alpha", &state, &env, b"memory", &[], false);
+    checkpoint_full(&store_b, "beta", &state, &env, b"memory", &[], false);
+    let a_text = store_a.to_str().unwrap().to_string();
+    let b_text = store_b.to_str().unwrap().to_string();
+    // The variable alone supplies the store.
+    let out = run_raw(&["sessions"], Some(&a_text));
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "alpha 1 1\n");
+    // The option wins over the variable.
+    let out = run_raw(&["--store", &b_text, "sessions"], Some(&a_text));
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "beta 1 1\n");
+    // An empty variable counts as unset, and the refusal
+    // names both.
+    let out = run_raw(&["sessions"], Some(""));
+    assert_eq!(out.status, 2);
+    assert!(
+        out.stderr
+            .contains("the following arguments are required: --store or WAYSIDE_STORE"),
+        "the refusal names both: {}",
+        out.stderr
+    );
+    let out = run_raw(&["sessions"], None);
+    assert_eq!(out.status, 2);
+    assert!(
+        out.stderr.contains("--store or WAYSIDE_STORE"),
+        "the refusal names both: {}",
+        out.stderr
     );
 }
 

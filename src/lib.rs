@@ -87,4 +87,8 @@ pub use operations::{
     verify_checkpoint, verify_checkpoint_strict, CheckpointOptions, IngestSources, PruneSelection,
     RestoreOptions,
 };
-pub use render::render_manifest;
+pub use render::{
+    render_checkpoint_json, render_compare_json, render_fork_json, render_gc_json,
+    render_list_json, render_manifest, render_prune_json, render_restore_json,
+    render_sessions_json, render_verify_json,
+};
