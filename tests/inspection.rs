@@ -59,7 +59,9 @@ fn compare_across_sessions_by_colon_targets() {
     let env = env_of(&[("K", "V")]);
     let databases = declare(&["data.db"]);
     let state_a = make_state(&base.join("state-a"), &[("data.db", b"alpha db")]);
-    checkpoint_full(&store, "alpha", &state_a, &env, b"memory", &databases, false);
+    checkpoint_full(
+        &store, "alpha", &state_a, &env, b"memory", &databases, false,
+    );
     let state_b = make_state(&base.join("state-b"), &[("data.db", b"beta db")]);
     checkpoint_full(&store, "beta", &state_b, &env, b"memory", &databases, false);
     let comparison = compare_sessions(&store, "alpha", 1, "beta", 1, false).unwrap();
@@ -123,7 +125,15 @@ fn compare_full_sections_judge_as_stated() {
     fs::create_dir_all(state_one.join("empty-a")).unwrap();
     fs::create_dir_all(state_one.join("shared-empty")).unwrap();
     let env_one = env_of(&[("A", "apple"), ("B", "berry")]);
-    checkpoint_full(&store, "alpha", &state_one, &env_one, b"mem-one", &[], false);
+    checkpoint_full(
+        &store,
+        "alpha",
+        &state_one,
+        &env_one,
+        b"mem-one",
+        &[],
+        false,
+    );
     let state_two = make_state(
         &base.join("state-two"),
         &[
@@ -135,7 +145,15 @@ fn compare_full_sections_judge_as_stated() {
     fs::create_dir_all(state_two.join("empty-b")).unwrap();
     fs::create_dir_all(state_two.join("shared-empty")).unwrap();
     let env_two = env_of(&[("A", "apple"), ("B", "cherry"), ("C", "date")]);
-    checkpoint_full(&store, "alpha", &state_two, &env_two, b"mem-two", &[], false);
+    checkpoint_full(
+        &store,
+        "alpha",
+        &state_two,
+        &env_two,
+        b"mem-two",
+        &[],
+        false,
+    );
 
     let comparison = compare_checkpoints_full(&store, "alpha", 1, 2).unwrap();
     let file_standings: Vec<(&str, &DatabaseStanding)> = comparison
@@ -260,9 +278,8 @@ fn run_raw(args: &[&str], env_store: Option<&str>) -> RawOutput {
 }
 
 fn parse_json(text: &str) -> serde_json::Value {
-    serde_json::from_str(text).unwrap_or_else(|error| {
-        panic!("the --json output does not parse: {error}\n{text}")
-    })
+    serde_json::from_str(text)
+        .unwrap_or_else(|error| panic!("the --json output does not parse: {error}\n{text}"))
 }
 
 #[test]
@@ -279,10 +296,7 @@ fn json_documents_carry_the_facts_of_the_text_output() {
     let doc = parse_json(&out.stdout);
     assert_eq!(doc["session"], "alpha");
     assert_eq!(doc["sequence"], 1);
-    let out = run_cli(
-        &store,
-        &["checkpoint", "alpha", "--state", &state_text],
-    );
+    let out = run_cli(&store, &["checkpoint", "alpha", "--state", &state_text]);
     assert_eq!(out.stdout, "session alpha checkpoint 2\n");
 
     let text_list = run_cli(&store, &["list", "alpha"]);
@@ -294,7 +308,10 @@ fn json_documents_carry_the_facts_of_the_text_output() {
     let text_lines: Vec<&str> = text_list.stdout.lines().collect();
     for (index, entry) in entries.iter().enumerate() {
         let parts: Vec<&str> = text_lines[index].splitn(2, ' ').collect();
-        assert_eq!(entry["sequence"].as_i64().unwrap(), parts[0].parse::<i64>().unwrap());
+        assert_eq!(
+            entry["sequence"].as_i64().unwrap(),
+            parts[0].parse::<i64>().unwrap()
+        );
         assert_eq!(entry["created_at"], parts[1]);
     }
 
@@ -327,7 +344,14 @@ fn json_documents_carry_the_facts_of_the_text_output() {
     let target_two_text = target_two.to_str().unwrap().to_string();
     let out = run_cli(
         &store,
-        &["rewind", "alpha", "1", "--target", &target_two_text, "--json"],
+        &[
+            "rewind",
+            "alpha",
+            "1",
+            "--target",
+            &target_two_text,
+            "--json",
+        ],
     );
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     let doc = parse_json(&out.stdout);
@@ -369,12 +393,16 @@ fn json_compare_and_gc_documents() {
         &base.join("state-one"),
         &[("data.db", b"one"), ("plain.txt", b"plain one")],
     );
-    checkpoint_full(&store, "alpha", &state_one, &env, b"mem-one", &databases, true);
+    checkpoint_full(
+        &store, "alpha", &state_one, &env, b"mem-one", &databases, true,
+    );
     let state_two = make_state(
         &base.join("state-two"),
         &[("data.db", b"two"), ("plain.txt", b"plain two")],
     );
-    checkpoint_full(&store, "alpha", &state_two, &env, b"mem-two", &databases, true);
+    checkpoint_full(
+        &store, "alpha", &state_two, &env, b"mem-two", &databases, true,
+    );
     let out = run_cli(&store, &["compare", "alpha", "1", "2", "--json"]);
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     let doc = parse_json(&out.stdout);
@@ -401,10 +429,7 @@ fn json_compare_and_gc_documents() {
     // An orphan blob for the sweep to report on.
     let orphan = b"orphan-content";
     let sha = sha256_hex(orphan);
-    let blob = store
-        .join("blobs")
-        .join(&sha[..2])
-        .join(&sha[2..]);
+    let blob = store.join("blobs").join(&sha[..2]).join(&sha[2..]);
     fs::create_dir_all(blob.parent().unwrap()).unwrap();
     fs::write(&blob, orphan).unwrap();
     let out = run_cli(&store, &["gc", "--json"]);
@@ -413,7 +438,10 @@ fn json_compare_and_gc_documents() {
     assert_eq!(doc["removed"], 1);
     assert_eq!(doc["bytes_reclaimed"], orphan.len() as u64);
     assert_eq!(doc["foreign"], serde_json::json!([]));
-    assert!(!blob.exists(), "the sweep ran under --json as it does in text");
+    assert!(
+        !blob.exists(),
+        "the sweep ran under --json as it does in text"
+    );
 }
 
 #[test]
@@ -556,9 +584,13 @@ fn compare_plain_output_and_model_stand_as_before() {
     let env = env_of(&[("K", "V")]);
     let databases = declare(&["data.db"]);
     let state_one = make_state(&base.join("state-one"), &[("data.db", b"one")]);
-    checkpoint_full(&store, "alpha", &state_one, &env, b"memory", &databases, false);
+    checkpoint_full(
+        &store, "alpha", &state_one, &env, b"memory", &databases, false,
+    );
     let state_two = make_state(&base.join("state-two"), &[("data.db", b"two")]);
-    checkpoint_full(&store, "alpha", &state_two, &env, b"memory", &databases, false);
+    checkpoint_full(
+        &store, "alpha", &state_two, &env, b"memory", &databases, false,
+    );
     let comparison = compare_checkpoints(&store, "alpha", 1, 2).unwrap();
     assert_eq!(comparison.second_session, "alpha");
     assert!(

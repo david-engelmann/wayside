@@ -2455,10 +2455,7 @@ pub fn gc(store: &Path, dry_run: bool) -> Result<GcReport> {
                 // The fan-out directory goes when the sweep
                 // emptied it or it already stood empty, and
                 // stands while anything stands inside it.
-                let stands_empty = fs::read_dir(&path)
-                    .map_err(read_err)?
-                    .next()
-                    .is_none();
+                let stands_empty = fs::read_dir(&path).map_err(read_err)?.next().is_none();
                 if stands_empty {
                     fs::remove_dir(&path).map_err(write_err)?;
                 } else {
@@ -2788,8 +2785,7 @@ fn compare_impl(
                     // standing only where both sides are /3
                     // records, the one field whose meaning is
                     // format-bound (WS-41).
-                    let flag_differs =
-                        first_v3 && second_v3 && left.executable != right.executable;
+                    let flag_differs = first_v3 && second_v3 && left.executable != right.executable;
                     if left.sha256 == right.sha256 && left.size == right.size && !flag_differs {
                         DatabaseStanding::Equal
                     } else {
@@ -2816,10 +2812,7 @@ fn compare_impl(
     comparison.env = keys
         .iter()
         .map(|key| {
-            let standing = match (
-                first_manifest.env.get(*key),
-                second_manifest.env.get(*key),
-            ) {
+            let standing = match (first_manifest.env.get(*key), second_manifest.env.get(*key)) {
                 (Some(left), Some(right)) if left == right => DatabaseStanding::Equal,
                 (Some(_), Some(_)) => DatabaseStanding::Different,
                 (Some(_), None) => DatabaseStanding::OnlyFirst,

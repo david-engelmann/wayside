@@ -878,7 +878,13 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             if compare_colon { 2 } else { 3 },
         ),
         "gc" => parse_sub(&command, &rest, &[], &["--dry-run", "--json"], 0),
-        "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &["--json"], 1),
+        "prune" => parse_sub(
+            &command,
+            &rest,
+            &["--sequence", "--keep-last"],
+            &["--json"],
+            1,
+        ),
         "sessions" => parse_sub(&command, &rest, &[], &["--json"], 0),
         "completions" => parse_sub(&command, &rest, &[], &[], 1),
         _ => parse_sub(&command, &rest, &[], &["--json"], 2),
@@ -1177,10 +1183,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 )
             };
             if args.has_flag("--json") {
-                print_output(&format!(
-                    "{}\n",
-                    wayside::render_compare_json(&comparison)
-                ))?;
+                print_output(&format!("{}\n", wayside::render_compare_json(&comparison)))?;
                 return Ok(ExitCode::from(0));
             }
             let mut text = String::new();
@@ -1216,12 +1219,8 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 }
                 if let Some(memory) = &comparison.memory {
                     match memory.standing {
-                        wayside::DatabaseStanding::Equal => {
-                            text.push_str("memory equal\n")
-                        }
-                        wayside::DatabaseStanding::Different => {
-                            text.push_str("memory different\n")
-                        }
+                        wayside::DatabaseStanding::Equal => text.push_str("memory equal\n"),
+                        wayside::DatabaseStanding::Different => text.push_str("memory different\n"),
                         _ => {}
                     }
                 }
@@ -1240,10 +1239,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "sessions" => {
             let sessions = wayside::list_sessions(&store)?;
             if args.has_flag("--json") {
-                print_output(&format!(
-                    "{}\n",
-                    wayside::render_sessions_json(&sessions)
-                ))?;
+                print_output(&format!("{}\n", wayside::render_sessions_json(&sessions)))?;
             } else {
                 let mut text = String::new();
                 for info in &sessions {
@@ -1262,9 +1258,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                 option_value(&args, "--sequence"),
                 option_value(&args, "--keep-last"),
             ) {
-                (Some(text), None) => {
-                    wayside::PruneSelection::Sequence(sequence_arg(text)?)
-                }
+                (Some(text), None) => wayside::PruneSelection::Sequence(sequence_arg(text)?),
                 (None, Some(text)) => wayside::PruneSelection::KeepLast(keep_last_arg(text)?),
                 _ => unreachable!("the parser settled exactly one selection form"),
             };

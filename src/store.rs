@@ -510,8 +510,7 @@ pub(crate) fn write_mark(root: &Path, session: &str, next: i128) -> Result<()> {
     };
     let dir = session_dir(root, session);
     fs::create_dir_all(&dir).map_err(write_err)?;
-    write_and_sync(&mark_path(root, session), format!("{next}\n").as_bytes())
-        .map_err(write_err)?;
+    write_and_sync(&mark_path(root, session), format!("{next}\n").as_bytes()).map_err(write_err)?;
     sync_dir(&dir).map_err(write_err)?;
     Ok(())
 }

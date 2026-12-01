@@ -14,9 +14,7 @@ use wayside::{
 };
 mod common;
 
-use common::{
-    checkpoint_dir, damage_manifest_text, expect_error, make_state, run_cli, sha256_hex,
-};
+use common::{checkpoint_dir, damage_manifest_text, expect_error, make_state, run_cli, sha256_hex};
 
 fn temp_dir(tag: &str) -> PathBuf {
     common::temp_dir("wayside-maintenance", tag)
@@ -144,12 +142,7 @@ fn v3_checkpoint_waits_while_the_store_lock_is_held() {
     fs::create_dir_all(&store).unwrap();
     let ready = base.join("ready");
     let release = base.join("release");
-    let holder = spawn_lock_holder(
-        &store.join("wayside.lock"),
-        "exclusive",
-        &ready,
-        &release,
-    );
+    let holder = spawn_lock_holder(&store.join("wayside.lock"), "exclusive", &ready, &release);
     wait_until(&ready, "the store lock hold");
     let mut writer = Command::new(env!("CARGO_BIN_EXE_wayside"))
         .arg("--store")
@@ -173,7 +166,10 @@ fn v3_checkpoint_waits_while_the_store_lock_is_held() {
             assert!(status.success(), "the /3 checkpoint failed: {status}");
             break;
         }
-        assert!(Instant::now() < deadline, "the /3 checkpoint never finished");
+        assert!(
+            Instant::now() < deadline,
+            "the /3 checkpoint never finished"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(list_checkpoints(&store, "alpha").unwrap().len(), 1);
@@ -297,9 +293,7 @@ fn gc_sweeps_a_mixed_store_by_the_format_branch() {
     fs::write(&foreign_root, b"not a blob").unwrap();
     let foreign_prefix = ["ab", "cd", "ef", "12", "34"]
         .iter()
-        .find(|prefix| {
-            !live_prefixes.contains(&prefix.to_string()) && *prefix != empty_prefix
-        })
+        .find(|prefix| !live_prefixes.contains(&prefix.to_string()) && *prefix != empty_prefix)
         .unwrap();
     let foreign_dir = store.join("blobs").join(foreign_prefix);
     fs::create_dir_all(&foreign_dir).unwrap();
@@ -351,10 +345,7 @@ fn gc_dry_run_reports_the_same_summary_and_deletes_nothing() {
     let dry = gc(&store, true).unwrap();
     assert_eq!(dry.removed, 1);
     assert_eq!(dry.staging_removed, 1);
-    assert_eq!(
-        dry.bytes_reclaimed,
-        (b"orphan-content".len() + 5) as u64
-    );
+    assert_eq!(dry.bytes_reclaimed, (b"orphan-content".len() + 5) as u64);
     assert!(
         blob_path(&store, &sha256_hex(b"orphan-content")).is_file(),
         "a dry run deletes nothing"
@@ -442,12 +433,7 @@ fn gc_waits_while_the_store_lock_is_held() {
     checkpoint_v3(&store, "alpha", &state, b"memory");
     let ready = base.join("ready");
     let release = base.join("release");
-    let holder = spawn_lock_holder(
-        &store.join("wayside.lock"),
-        "exclusive",
-        &ready,
-        &release,
-    );
+    let holder = spawn_lock_holder(&store.join("wayside.lock"), "exclusive", &ready, &release);
     wait_until(&ready, "the store lock hold");
     let mut sweep = Command::new(env!("CARGO_BIN_EXE_wayside"))
         .arg("--store")
@@ -488,10 +474,7 @@ fn cli_gc_prints_the_summary_line() {
 }
 
 fn mark_path(store: &Path, session: &str) -> PathBuf {
-    store
-        .join("sessions")
-        .join(session)
-        .join("next_sequence")
+    store.join("sessions").join(session).join("next_sequence")
 }
 
 fn mark_text(store: &Path, session: &str) -> String {
@@ -600,8 +583,7 @@ fn fork_into_an_emptied_session_assigns_from_the_mark() {
     let out = run_cli(&store, &["fork", "alpha", "1", "gamma"]);
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     assert_eq!(
-        out.stdout,
-        "forked session alpha checkpoint 1 to session gamma checkpoint 2\n",
+        out.stdout, "forked session alpha checkpoint 1 to session gamma checkpoint 2\n",
         "the fork line prints the manifest's real sequence"
     );
 }
@@ -638,13 +620,7 @@ fn corrupt_mark_refuses_a_write_naming_the_file() {
     let env = env_of(&[("K", "V")]);
     checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
     fs::write(mark_path(&store, "alpha"), b"not a number\n").unwrap();
-    let error = expect_error(checkpoint(
-        &store,
-        "alpha",
-        &state,
-        Some(&env),
-        b"memory",
-    ));
+    let error = expect_error(checkpoint(&store, "alpha", &state, Some(&env), b"memory"));
     match &error {
         Error::Corrupt(message) => {
             assert!(
@@ -676,13 +652,7 @@ fn linked_mark_refuses_a_write_as_corrupt() {
     checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
     fs::remove_file(mark_path(&store, "alpha")).unwrap();
     std::os::unix::fs::symlink(base.join("elsewhere"), mark_path(&store, "alpha")).unwrap();
-    let error = expect_error(checkpoint(
-        &store,
-        "alpha",
-        &state,
-        Some(&env),
-        b"memory",
-    ));
+    let error = expect_error(checkpoint(&store, "alpha", &state, Some(&env), b"memory"));
     match &error {
         Error::Corrupt(message) => {
             assert!(
