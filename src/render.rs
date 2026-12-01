@@ -265,7 +265,7 @@ fn render_standings_array(
     for (index, (name, standing)) in entries.iter().enumerate() {
         write_indent(out, level + 1);
         out.push_str("{\n");
-        let fields = vec![
+        let fields = [
             render_field_at(level + 2, key_name, |field| {
                 escape_json_string(name, field);
             }),
@@ -368,7 +368,7 @@ pub fn render_list_json(entries: &[CheckpointInfo]) -> String {
     for (index, entry) in entries.iter().enumerate() {
         write_indent(&mut out, 1);
         out.push_str("{\n");
-        let fields = vec![
+        let fields = [
             render_field_at(2, "created_at", |field| {
                 escape_json_string(&entry.created_at, field);
             }),
@@ -528,7 +528,7 @@ pub fn render_compare_json(comparison: &Comparison) -> String {
     if let Some(memory) = &comparison.memory {
         fields.push(render_field("memory", |field| {
             field.push_str("{\n");
-            let inner = vec![render_field_at(2, "standing", |inner_field| {
+            let inner = [render_field_at(2, "standing", |inner_field| {
                 escape_json_string(standing_word(&memory.standing), inner_field);
             })];
             field.push_str(&inner.join(",\n"));
