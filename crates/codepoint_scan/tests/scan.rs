@@ -22,11 +22,17 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 #[cfg(unix)]
 fn non_utf8_filename_unsupported(err: &std::io::Error) -> bool {
-    // EILSEQ is 84 on both Linux and macOS, and macOS APFS
-    // also refuses with EPERM (1). The scanner crate carries
-    // no libc dependency, so the numbers stand named here
-    // where the root suites name them through libc.
-    err.raw_os_error() == Some(84) || (cfg!(target_os = "macos") && err.raw_os_error() == Some(1))
+    // The refusal is named through libc, as the root suites
+    // name it, because the errno value is a platform
+    // constant that differs across the unixes. EILSEQ is
+    // 84 on Linux and 92 on macOS, and macOS APFS also
+    // refuses with EPERM. The numbers stood spelled as the
+    // Linux values when the pins moved into this crate in
+    // WS-S5, and the macOS leg of the hosted gate answered
+    // 92 against the spelled 84 and failed both pins at
+    // their staging.
+    err.raw_os_error() == Some(libc::EILSEQ)
+        || (cfg!(target_os = "macos") && err.raw_os_error() == Some(libc::EPERM))
 }
 
 #[cfg(unix)]

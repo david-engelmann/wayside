@@ -7,3 +7,6 @@ publish = false
 description = "Internal codepoint scanner for the wayside workspace"
 license = "MIT"
 repository = "https://github.com/david-engelmann/wayside"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
