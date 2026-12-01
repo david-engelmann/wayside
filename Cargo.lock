@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "wayside"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "getrandom",
@@ -507,7 +507,7 @@ dependencies = [
 
 [[package]]
 name = "wayside-bindings"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pyo3",
  "wayside",
