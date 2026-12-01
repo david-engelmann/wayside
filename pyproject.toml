@@ -1,0 +1,45 @@
+[build-system]
+requires = ["maturin>=1.5,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "wayside"
+version = "1.0.0"
+description = "Checkpointing for agent sessions that snapshots the full working state of files, env, agent memory, and declared database bundles, so any run can resume, fork, or rewind."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+keywords = ["checkpointing", "sessions", "agents", "snapshots", "backup"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/david-engelmann/wayside"
+Repository = "https://github.com/david-engelmann/wayside"
+Documentation = "https://docs.rs/wayside"
+Changelog = "https://github.com/david-engelmann/wayside/blob/main/CHANGELOG.md"
+
+[tool.maturin]
+manifest-path = "bindings/Cargo.toml"
+module-name = "wayside._wayside"
+python-source = "python"
+features = ["extension-module"]
+include = [{ path = "LICENSE", format = ["sdist", "wheel"] }]
+exclude = ["tests/**", "crates/**", ".github/**", "Dockerfile", ".dockerignore"]

@@ -285,7 +285,7 @@ wayside completions bash
 
 ### The Python binding
 
-The binding wraps the same library for Python callers. It exposes eight operations, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The maintenance and widened inspection commands, gc and prune and sessions and the full and cross-session compare, stand on the command line and the Rust library only, so a Python caller's store maintenance stays a command line act. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root.
+The binding wraps the same library for Python callers. It exposes eight operations, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The maintenance and widened inspection commands, gc and prune and sessions and the full and cross-session compare, stand on the command line and the Rust library only, so a Python caller's store maintenance stays a command line act. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root, where the root pyproject.toml carries the packaging metadata and the package itself stands at python/wayside with its PEP 561 marker and its strict type stub.
 
 ```
 python3 -m venv .venv

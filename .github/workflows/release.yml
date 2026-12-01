@@ -34,13 +34,13 @@ jobs:
           import os, pathlib, re, tomllib
           cargo = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
           bind_cargo = tomllib.loads(pathlib.Path("bindings/Cargo.toml").read_text(encoding="utf-8"))
-          pyproject = tomllib.loads(pathlib.Path("bindings/pyproject.toml").read_text(encoding="utf-8"))
-          init_py = pathlib.Path("bindings/python/wayside/__init__.py").read_text(encoding="utf-8")
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          init_py = pathlib.Path("python/wayside/__init__.py").read_text(encoding="utf-8")
           m = re.search(r'^__version__\s*=\s*"([^"]+)"', init_py, re.M)
-          assert m is not None, "missing __version__ in bindings/python/wayside/__init__.py"
+          assert m is not None, "missing __version__ in python/wayside/__init__.py"
           ver = cargo["package"]["version"]
           assert bind_cargo["package"]["version"] == ver, "bindings/Cargo.toml version mismatch"
-          assert pyproject["project"]["version"] == ver, "bindings/pyproject.toml version mismatch"
+          assert pyproject["project"]["version"] == ver, "pyproject.toml version mismatch"
           assert m.group(1) == ver, "__init__.py __version__ mismatch"
           if os.environ.get("REF_TYPE") == "tag":
               expected = f"v{ver}"
