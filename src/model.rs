@@ -83,7 +83,8 @@ pub struct Manifest {
     pub files: Vec<FileEntry>,
     /// The recorded database bundles, empty for every /1 manifest.
     pub databases: Vec<DatabaseEntry>,
-    /// The recorded empty directories of the state tree, empty when none were recorded.
+    /// The recorded directories of the state tree, each one a directory with no
+    /// recorded payload at or below it, empty when none were recorded.
     pub directories: Vec<String>,
     /// The opaque lease epoch a /3 checkpoint recorded with --lease-epoch, if any.
     pub lease_epoch: Option<i128>,
@@ -210,11 +211,12 @@ pub struct GcReport {
     pub examined: u64,
     /// The count of blobs kept because a /3 manifest references them.
     pub kept: u64,
-    /// The count of unreferenced blobs removed.
+    /// The count of unreferenced blobs removed, or that a dry run would remove.
     pub removed: u64,
-    /// The count of staging files removed.
+    /// The count of staging files removed, or that a dry run would remove.
     pub staging_removed: u64,
-    /// The bytes reclaimed over the removed blobs and staging files.
+    /// The bytes reclaimed over the removed blobs and staging files, or that a
+    /// dry run would reclaim.
     pub bytes_reclaimed: u64,
     /// The foreign paths inside blobs that stood untouched, in path order.
     pub foreign: Vec<String>,
