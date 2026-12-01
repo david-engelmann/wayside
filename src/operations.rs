@@ -1,8 +1,8 @@
 //! The operations, checkpoint and restore and rewind and fork and the readers.
 
 use crate::blobs::{
-    copy_file_plain, manifest_is_v3, materialize_blob, store_is_v3_initialized, BlobWriter,
-    STREAM_CHUNK,
+    blobs_dir, copy_file_plain, manifest_is_v3, materialize_blob, store_is_v3_initialized,
+    BlobWriter, STREAM_CHUNK,
 };
 use crate::capture::{
     bound_error, bundle_names, changed_during_capture, join_rel, new_manifest, new_manifest_v3,
@@ -19,12 +19,14 @@ use crate::helpers::{
 use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
-    DatabaseStanding, FileEntry, ForkRef, Manifest, MemoryEntry,
+    DatabaseStanding, DirectoryComparison, EnvComparison, FileComparison, FileEntry, ForkRef,
+    GcReport, Manifest, MemoryComparison, MemoryEntry, PruneReport, SessionInfo,
 };
 use crate::store::{
-    check_session_links, create_checkpoints_dir, load_manifest, locked, no_checkpoint,
-    now_isoformat, published_directory_sequences, published_sequences, read_verified,
-    read_verified_paths, require_session, verify_payloads,
+    advance_mark, assign_sequence, check_session_links, create_checkpoints_dir, derived_sequence,
+    load_manifest, locked, locked_blobs, no_checkpoint, now_isoformat, published_sequences,
+    read_mark, read_verified, read_verified_paths, require_session, sequence_slots,
+    sessions_census, verify_payloads, write_mark,
 };
 use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, FORMAT_V3, MEMORY_FILE_NAME};
 use sha2::{Digest, Sha256};
@@ -405,6 +407,17 @@ fn checkpoint_inner(
     // branches on, so the proof below and the write follow
     // one standing.
     let write_v3 = v3_requested || store_is_v3_initialized(store);
+    // The dual lock of WS-37: a /3 write additionally holds
+    // the blobs lock in shared mode from here, before its
+    // first blob staging, until this call returns after
+    // publication, so a garbage collection holding the blobs
+    // lock exclusive never sweeps a live writer's staging. A
+    // /1 or /2 write stages no blobs and takes no second lock.
+    let _blobs_lock = if write_v3 {
+        Some(locked_blobs(store, true)?)
+    } else {
+        None
+    };
     // The two pass proof of WS-13, under the store lock: read
     // every bundle twice and refuse a bundle whose readings
     // disagree, before any sequence is assigned. The proof
@@ -428,35 +441,17 @@ fn checkpoint_inner(
         }
     }
     create_checkpoints_dir(store, session)?;
-    let sequences = published_sequences(store, session);
-    let directories = published_directory_sequences(store, session);
-    let sequence = match directories.last() {
-        Some(last) => last.checked_add(1).ok_or_else(|| {
-            Error::wayside(format!(
-                "session {session} stands at sequence {last} in the \
-                 store at {}, and no sequence past it can be \
-                 assigned, so the checkpoint is refused",
-                store.display()
-            ))
-        })?,
-        None => {
-            // No checkpoint stands as a directory yet, so the
-            // assignment takes the first slot carrying no counted
-            // entry at all, advancing past any damaged slots that
-            // predate the history of the session (WS-25).
-            let mut candidate = 1;
-            while sequences.contains(&candidate) {
-                candidate += 1;
-            }
-            candidate
-        }
-    };
+    // Assignment under the high-water mark of WS-39: the
+    // greater of the mark and the standing derivation, the
+    // mark advancing as the publication of the assigned
+    // value completes under the lock this call still holds.
+    let sequence = assign_sequence(store, session, "the checkpoint")?;
     // The v3 write of WS-29: where the call requests v3 or
     // the store stands initialized, the checkpoint is written
     // as wayside-checkpoint/3 with its payloads in the blob
     // store, and the standing write below never runs.
     if write_v3 {
-        return write_checkpoint_v3(
+        let manifest = write_checkpoint_v3(
             store,
             session,
             state_dir,
@@ -470,7 +465,11 @@ fn checkpoint_inner(
             &walked_directories,
             sequence,
             &options,
-        );
+        )?;
+        // The mark advances as the publication completes,
+        // under the lock this call still holds (WS-39).
+        advance_mark(store, session, sequence)?;
+        return Ok(manifest);
     }
     if !retain_bytes {
         // The walk retained nothing because the store stood
@@ -571,6 +570,9 @@ fn checkpoint_inner(
     }
     payloads.sort_by(|a, b| a.0.cmp(&b.0));
     publish(store, session, sequence, &manifest, &payloads, memory)?;
+    // The mark advances as the publication completes, under
+    // the lock this call still holds (WS-39).
+    advance_mark(store, session, sequence)?;
     Ok(manifest)
 }
 
@@ -2250,6 +2252,10 @@ pub fn fork(
         )));
     }
     create_checkpoints_dir(store, new_session)?;
+    // Fork assigns through the high-water mark of WS-39, in
+    // place of the literal first sequence it wrote before
+    // this amendment.
+    let assigned = assign_sequence(store, new_session, "the fork")?;
     // Fork follows the standing of the store it writes into
     // (WS-29): where the store stands initialized, or the
     // source is itself a /3 checkpoint, the fork is written
@@ -2259,6 +2265,15 @@ pub fn fork(
     // already stand in the store, deduplication being
     // store-wide, so nothing is copied for one.
     let write_v3 = store_is_v3_initialized(store) || manifest_is_v3(&manifest);
+    // The dual lock of WS-37, as at the checkpoint seat: a
+    // fork that writes /3 or ingests into the blob store
+    // holds the blobs lock in shared mode from before its
+    // first blob staging until publication completes.
+    let _blobs_lock = if write_v3 {
+        Some(locked_blobs(store, true)?)
+    } else {
+        None
+    };
     if write_v3 && !manifest_is_v3(&manifest) {
         for (_, data) in &entries {
             store_blob_bytes(store, data)?;
@@ -2267,7 +2282,7 @@ pub fn fork(
     }
     let mut forked = Manifest {
         session: new_session.to_string(),
-        sequence: 1,
+        sequence: assigned,
         created_at: now_isoformat(),
         forked_from: Some(ForkRef {
             session: source_session.to_string(),
@@ -2277,11 +2292,310 @@ pub fn fork(
     };
     if write_v3 {
         forked.format = FORMAT_V3.to_string();
-        publish_v3(store, new_session, 1, &forked)?;
+        publish_v3(store, new_session, assigned, &forked)?;
     } else {
-        publish(store, new_session, 1, &forked, &entries, &memory)?;
+        publish(store, new_session, assigned, &forked, &entries, &memory)?;
     }
+    // The mark advances as the publication completes, under
+    // the lock this call still holds (WS-39).
+    advance_mark(store, new_session, assigned)?;
     Ok(forked)
+}
+
+/// Whether a name is a blob fan-out directory name, exactly
+/// two lowercase hex characters (WS-29).
+fn is_fanout_name(name: &str) -> bool {
+    name.len() == 2
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether a name is the tail of a blob address inside its
+/// fan-out directory, exactly sixty-two lowercase hex
+/// characters (WS-29).
+fn is_blob_tail_name(name: &str) -> bool {
+    name.len() == 62
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Collect the store's unreferenced blobs (WS-38). Takes the
+/// store lock and then the blobs lock exclusive, in the order
+/// of WS-37, computes the live set from every /3 manifest in
+/// the store at its three blob seats, and deletes the finished
+/// blobs outside the live set, the staging files standing in
+/// blobs, and the fan-out directories left empty. Foreign
+/// shapes inside blobs are never deleted and are reported as
+/// standing. A store whose blobs do not stand sweeps as a
+/// clean no-op creating neither blobs nor the second lock
+/// file. A damaged manifest refuses the sweep whole before
+/// anything is deleted. A dry run computes the same report
+/// and deletes nothing.
+pub fn gc(store: &Path, dry_run: bool) -> Result<GcReport> {
+    let _lock = locked(store)?;
+    let blobs = blobs_dir(store);
+    let blobs_meta = match fs::symlink_metadata(&blobs) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Ok(GcReport {
+                examined: 0,
+                kept: 0,
+                removed: 0,
+                staging_removed: 0,
+                bytes_reclaimed: 0,
+                foreign: Vec::new(),
+            });
+        }
+    };
+    if !blobs_meta.is_dir() || blobs_meta.file_type().is_symlink() {
+        return Err(Error::Corrupt(format!(
+            "the store is corrupt, what stands at {} is not a directory, \
+             and the blob store stands as a directory at the store root",
+            blobs.display()
+        )));
+    }
+    let _blobs_lock = locked_blobs(store, false)?;
+    // The live set, from /3 manifests alone. In a /1 and a /2
+    // manifest the hash fields name per-checkpoint copies and
+    // never blobs, so the census branches on the format of
+    // each manifest it reads (WS-38).
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    for session in sessions_census(store)? {
+        check_session_links(store, &session)?;
+        for (sequence, _) in sequence_slots(store, &session) {
+            let manifest = load_manifest(store, &session, sequence)?;
+            if manifest_is_v3(&manifest) {
+                for file in &manifest.files {
+                    live.insert(file.sha256.clone());
+                }
+                for database in &manifest.databases {
+                    for member in &database.members {
+                        live.insert(member.sha256.clone());
+                    }
+                }
+                live.insert(manifest.memory.sha256.clone());
+            }
+        }
+    }
+    let read_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be read, {exc}",
+            store.display()
+        ))
+    };
+    let write_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be written, {exc}",
+            store.display()
+        ))
+    };
+    let mut report = GcReport {
+        examined: 0,
+        kept: 0,
+        removed: 0,
+        staging_removed: 0,
+        bytes_reclaimed: 0,
+        foreign: Vec::new(),
+    };
+    let mut root_entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+    for entry in fs::read_dir(&blobs).map_err(read_err)? {
+        let entry = entry.map_err(read_err)?;
+        let file_type = entry.file_type().map_err(read_err)?;
+        root_entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            file_type,
+        ));
+    }
+    root_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path, file_type) in root_entries {
+        if name.starts_with(".tmp-") && file_type.is_file() {
+            // A staging file standing while both locks are
+            // held is dead by construction, because a live
+            // writer stages only while it holds the blobs
+            // lock in shared mode (WS-37).
+            report.staging_removed += 1;
+            report.bytes_reclaimed += fs::symlink_metadata(&path).map_err(read_err)?.len();
+            if !dry_run {
+                fs::remove_file(&path).map_err(write_err)?;
+            }
+        } else if is_fanout_name(&name) && file_type.is_dir() {
+            let mut children: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+            for entry in fs::read_dir(&path).map_err(read_err)? {
+                let entry = entry.map_err(read_err)?;
+                let child_type = entry.file_type().map_err(read_err)?;
+                children.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                    child_type,
+                ));
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for (child_name, child_path, child_type) in children {
+                if is_blob_tail_name(&child_name) && child_type.is_file() {
+                    report.examined += 1;
+                    let address = format!("{name}{child_name}");
+                    if live.contains(&address) {
+                        report.kept += 1;
+                    } else {
+                        report.removed += 1;
+                        report.bytes_reclaimed +=
+                            fs::symlink_metadata(&child_path).map_err(read_err)?.len();
+                        if !dry_run {
+                            fs::remove_file(&child_path).map_err(write_err)?;
+                        }
+                    }
+                } else {
+                    report.foreign.push(child_path.display().to_string());
+                }
+            }
+            if !dry_run {
+                // The fan-out directory goes when the sweep
+                // emptied it or it already stood empty, and
+                // stands while anything stands inside it.
+                let stands_empty = fs::read_dir(&path).map_err(read_err)?.next().is_none();
+                if stands_empty {
+                    fs::remove_dir(&path).map_err(write_err)?;
+                } else {
+                    crate::store::sync_dir(&path).map_err(write_err)?;
+                }
+            }
+        } else {
+            report.foreign.push(path.display().to_string());
+        }
+    }
+    if !dry_run {
+        crate::store::sync_dir(&blobs).map_err(write_err)?;
+    }
+    report.foreign.sort();
+    Ok(report)
+}
+
+/// Which checkpoints a prune deletes (WS-39): exactly the
+/// one named sequence, or every counted checkpoint earlier
+/// than the newest named count.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PruneSelection {
+    Sequence(i64),
+    KeepLast(u64),
+}
+
+/// Delete counted checkpoints of one session by slot
+/// (WS-39). Takes the store lock alone, because prune touches
+/// no blob. Selection is by counted slot, so a damaged slot
+/// can be selected and deleted without its manifest being
+/// read. A selected slot standing as anything other than a
+/// directory refuses as corrupt before anything is deleted.
+/// The high-water mark is never lowered, and on a session
+/// carrying no mark the mark is written at the standing
+/// derivation before anything is deleted, so the first prune
+/// of a legacy store establishes the record ahead of the
+/// deletion.
+pub fn prune(store: &Path, session: &str, selection: PruneSelection) -> Result<PruneReport> {
+    validate_session_id(session)?;
+    if let PruneSelection::Sequence(sequence) = selection {
+        validate_sequence(sequence)?;
+    }
+    let _lock = locked(store)?;
+    check_session_links(store, session)?;
+    require_session(store, session)?;
+    if read_mark(store, session)?.is_none() {
+        let derived = derived_sequence(store, session, "the prune")?;
+        write_mark(store, session, derived as i128)?;
+    }
+    let counted = published_sequences(store, session);
+    let selected: Vec<i64> = match selection {
+        PruneSelection::Sequence(sequence) => {
+            if !counted.contains(&sequence) {
+                return Err(no_checkpoint(store, session, sequence));
+            }
+            vec![sequence]
+        }
+        PruneSelection::KeepLast(keep) => {
+            let keep = usize::try_from(keep).unwrap_or(usize::MAX);
+            let drop_count = counted.len().saturating_sub(keep);
+            counted[..drop_count].to_vec()
+        }
+    };
+    // Every selected slot is judged before anything is
+    // deleted, so a refusal leaves the session untouched.
+    let slots = sequence_slots(store, session);
+    for sequence in &selected {
+        let stands_as_directory = slots
+            .iter()
+            .find(|(slot, _)| slot == sequence)
+            .map(|(_, stands)| *stands)
+            .unwrap_or(false);
+        if !stands_as_directory {
+            let path = crate::store::checkpoints_dir(store, session)
+                .join(crate::store::sequence_name(*sequence));
+            return Err(Error::Corrupt(format!(
+                "the store is corrupt, checkpoint {sequence} of session {session} \
+                 stands at {} as something other than a directory, so prune \
+                 will not remove it",
+                path.display()
+            )));
+        }
+    }
+    let write_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be written, {exc}",
+            store.display()
+        ))
+    };
+    for sequence in &selected {
+        let path = crate::store::checkpoints_dir(store, session)
+            .join(crate::store::sequence_name(*sequence));
+        fs::remove_dir_all(&path).map_err(write_err)?;
+    }
+    if !selected.is_empty() {
+        crate::store::sync_dir(&crate::store::checkpoints_dir(store, session))
+            .map_err(write_err)?;
+    }
+    Ok(PruneReport {
+        session: session.to_string(),
+        removed: selected,
+    })
+}
+
+/// List the sessions of the store (WS-40), in name order,
+/// each with the count of its counted checkpoints and its
+/// newest counted sequence, from the sequence slots alone.
+/// No manifest is loaded, so a damaged manifest cannot fail
+/// the listing, and no lock is taken and the high-water mark
+/// is never read. The census refuses the whole listing on a
+/// directory in the sessions directory whose name fails the
+/// session id rules, and ignores entries that do not stand
+/// as directories. A store root that does not stand at all
+/// refuses in the NotFound family.
+pub fn list_sessions(store: &Path) -> Result<Vec<SessionInfo>> {
+    match fs::symlink_metadata(store) {
+        Ok(_) => {}
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::NotFound(format!(
+                "the store at {} does not stand",
+                store.display()
+            )));
+        }
+        Err(exc) => {
+            return Err(Error::wayside(format!(
+                "the store at {} cannot be read, {exc}",
+                store.display()
+            )));
+        }
+    }
+    let mut result = Vec::new();
+    for name in sessions_census(store)? {
+        let slots = sequence_slots(store, &name);
+        result.push(SessionInfo {
+            count: slots.len() as u64,
+            newest: slots.last().map(|(sequence, _)| *sequence),
+            name,
+        });
+    }
+    Ok(result)
 }
 
 /// Return sequence and created_at for each published
@@ -2351,11 +2665,49 @@ pub fn compare_checkpoints(
     first: i64,
     second: i64,
 ) -> Result<Comparison> {
-    validate_session_id(session)?;
+    compare_impl(store, session, first, session, second, false)
+}
+
+/// Compare two checkpoints of one session in full (WS-41):
+/// the databases of WS-18 and the files and env and memory
+/// and directories sections, every fact from the two
+/// manifests alone.
+pub fn compare_checkpoints_full(
+    store: &Path,
+    session: &str,
+    first: i64,
+    second: i64,
+) -> Result<Comparison> {
+    compare_impl(store, session, first, session, second, true)
+}
+
+/// Compare two checkpoints standing in either session
+/// (WS-41), plainly or in full.
+pub fn compare_sessions(
+    store: &Path,
+    first_session: &str,
+    first: i64,
+    second_session: &str,
+    second: i64,
+    full: bool,
+) -> Result<Comparison> {
+    compare_impl(store, first_session, first, second_session, second, full)
+}
+
+fn compare_impl(
+    store: &Path,
+    first_session: &str,
+    first: i64,
+    second_session: &str,
+    second: i64,
+    full: bool,
+) -> Result<Comparison> {
+    validate_session_id(first_session)?;
+    validate_session_id(second_session)?;
     validate_sequence(first)?;
     validate_sequence(second)?;
-    let first_manifest = load_manifest(store, session, first)?;
-    let second_manifest = load_manifest(store, session, second)?;
+    let first_manifest = load_manifest(store, first_session, first)?;
+    let second_manifest = load_manifest(store, second_session, second)?;
     let first_digests: BTreeMap<&str, &str> = first_manifest
         .databases
         .iter()
@@ -2389,10 +2741,134 @@ pub fn compare_checkpoints(
             }
         })
         .collect();
-    Ok(Comparison {
-        session: session.to_string(),
+    let mut comparison = Comparison {
+        session: first_session.to_string(),
         first,
+        second_session: second_session.to_string(),
         second,
         databases,
-    })
+        files: Vec::new(),
+        env: Vec::new(),
+        memory: None,
+        directories: Vec::new(),
+    };
+    if !full {
+        return Ok(comparison);
+    }
+    // The full sections of WS-41, from the two manifests
+    // alone.
+    let first_v3 = manifest_is_v3(&first_manifest);
+    let second_v3 = manifest_is_v3(&second_manifest);
+    let first_files: BTreeMap<&str, &FileEntry> = first_manifest
+        .files
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let second_files: BTreeMap<&str, &FileEntry> = second_manifest
+        .files
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut file_paths: Vec<&str> = first_files.keys().copied().collect();
+    for path in second_files.keys() {
+        if !first_files.contains_key(path) {
+            file_paths.push(path);
+        }
+    }
+    file_paths.sort_unstable();
+    comparison.files = file_paths
+        .iter()
+        .map(|path| {
+            let standing = match (first_files.get(path), second_files.get(path)) {
+                (Some(left), Some(right)) => {
+                    // The executable flag is part of the
+                    // standing only where both sides are /3
+                    // records, the one field whose meaning is
+                    // format-bound (WS-41).
+                    let flag_differs = first_v3 && second_v3 && left.executable != right.executable;
+                    if left.sha256 == right.sha256 && left.size == right.size && !flag_differs {
+                        DatabaseStanding::Equal
+                    } else {
+                        DatabaseStanding::Different
+                    }
+                }
+                (Some(_), None) => DatabaseStanding::OnlyFirst,
+                (None, Some(_)) => DatabaseStanding::OnlySecond,
+                (None, None) => DatabaseStanding::Equal,
+            };
+            FileComparison {
+                path: path.to_string(),
+                standing,
+            }
+        })
+        .collect();
+    let mut keys: Vec<&str> = first_manifest.env.keys().map(|key| key.as_str()).collect();
+    for key in second_manifest.env.keys() {
+        if !first_manifest.env.contains_key(key) {
+            keys.push(key.as_str());
+        }
+    }
+    keys.sort_unstable();
+    comparison.env = keys
+        .iter()
+        .map(|key| {
+            let standing = match (first_manifest.env.get(*key), second_manifest.env.get(*key)) {
+                (Some(left), Some(right)) if left == right => DatabaseStanding::Equal,
+                (Some(_), Some(_)) => DatabaseStanding::Different,
+                (Some(_), None) => DatabaseStanding::OnlyFirst,
+                (None, Some(_)) => DatabaseStanding::OnlySecond,
+                (None, None) => DatabaseStanding::Equal,
+            };
+            EnvComparison {
+                key: key.to_string(),
+                standing,
+            }
+        })
+        .collect();
+    comparison.memory = Some(MemoryComparison {
+        standing: if first_manifest.memory.sha256 == second_manifest.memory.sha256
+            && first_manifest.memory.size == second_manifest.memory.size
+        {
+            DatabaseStanding::Equal
+        } else {
+            DatabaseStanding::Different
+        },
+    });
+    let first_dirs: BTreeSet<&str> = first_manifest
+        .directories
+        .iter()
+        .map(|path| path.as_str())
+        .collect();
+    let second_dirs: BTreeSet<&str> = second_manifest
+        .directories
+        .iter()
+        .map(|path| path.as_str())
+        .collect();
+    let mut dir_paths: Vec<&str> = first_dirs.iter().copied().collect();
+    for path in second_dirs.iter() {
+        if !first_dirs.contains(path) {
+            dir_paths.push(path);
+        }
+    }
+    dir_paths.sort_unstable();
+    comparison.directories = dir_paths
+        .iter()
+        .map(|path| {
+            // A directory standing is a fact about the record
+            // and vouches for no stored byte (WS-41), so a
+            // path recorded on both sides stands equal and
+            // the standing is never Different.
+            let standing = match (first_dirs.contains(path), second_dirs.contains(path)) {
+                (true, true) => DatabaseStanding::Equal,
+                (true, false) => DatabaseStanding::OnlyFirst,
+                (false, true) => DatabaseStanding::OnlySecond,
+                (false, false) => DatabaseStanding::Equal,
+            };
+            DirectoryComparison {
+                path: path.to_string(),
+                standing,
+            }
+        })
+        .collect();
+    Ok(comparison)
 }

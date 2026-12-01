@@ -8,6 +8,10 @@
 //! holds an exclusive flock on the lock file across the whole
 //! read and assign and write and rename, so racing processes
 //! cannot reuse a sequence number or interleave a publication. A
+//! writer that stages blobs also holds a shared lock on a second
+//! lock file at the store root while it stages, and garbage
+//! collection holds that file exclusive while it sweeps, so a
+//! sweep never runs against a live writer's staging (WS-37). A
 //! checkpoint is assembled under a temporary name and renamed
 //! into place only when it is complete, and it is never modified
 //! afterwards.
@@ -41,6 +45,8 @@ pub const FORMAT_V3: &str = "wayside-checkpoint/3";
 /// an unbounded lock hold against every other writer.
 pub const BUNDLE_BOUND: u64 = 268435456;
 const LOCK_NAME: &str = "wayside.lock";
+const BLOBS_LOCK_NAME: &str = "wayside-blobs.lock";
+const NEXT_SEQUENCE_NAME: &str = "next_sequence";
 const SESSIONS_NAME: &str = "sessions";
 const CHECKPOINTS_NAME: &str = "checkpoints";
 const MANIFEST_NAME: &str = "manifest.json";
@@ -70,13 +76,19 @@ pub use helpers::{py_repr, validate_session_id};
 pub use manifest::{path_has_windows_hazard, path_is_unsafe};
 pub use model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
-    DatabaseStanding, FileEntry, ForkRef, Manifest, MemoryEntry,
+    DatabaseStanding, DirectoryComparison, EnvComparison, FileComparison, FileEntry, ForkRef,
+    GcReport, Manifest, MemoryComparison, MemoryEntry, PruneReport, SessionInfo,
 };
 pub use operations::{
     checkpoint, checkpoint_with_databases, checkpoint_with_databases_and_reader,
     checkpoint_with_ingestion, checkpoint_with_options, checkpoint_with_reader,
-    compare_checkpoints, fork, list_checkpoints, restore, restore_with_options, rewind,
-    rewind_with_options, show, verify_checkpoint, verify_checkpoint_strict, CheckpointOptions,
-    IngestSources, RestoreOptions,
+    compare_checkpoints, compare_checkpoints_full, compare_sessions, fork, gc, list_checkpoints,
+    list_sessions, prune, restore, restore_with_options, rewind, rewind_with_options, show,
+    verify_checkpoint, verify_checkpoint_strict, CheckpointOptions, IngestSources, PruneSelection,
+    RestoreOptions,
 };
-pub use render::render_manifest;
+pub use render::{
+    render_checkpoint_json, render_compare_json, render_fork_json, render_gc_json,
+    render_list_json, render_manifest, render_prune_json, render_restore_json,
+    render_sessions_json, render_verify_json,
+};

@@ -2835,10 +2835,18 @@ fn cli_help_prints_the_usage_and_exits_zero() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code().unwrap_or(-1), 0, "{stdout}");
+    // WS-S4: the usage line carries the --version flag and the
+    // command list carries the maintenance commands, as the
+    // mechanical consequence of the new surface standing in
+    // the usage and help text.
     assert!(
-        stdout.starts_with("usage: wayside [-h] --store STORE"),
+        stdout.starts_with("usage: wayside [-h] [--version] --store STORE"),
         "{stdout}"
     );
+    assert!(stdout.contains("--version"), "{stdout}");
+    assert!(stdout.contains("gc"), "{stdout}");
+    assert!(stdout.contains("prune"), "{stdout}");
+    assert!(stdout.contains("sessions"), "{stdout}");
     assert!(
         stdout.contains("record a new checkpoint of a session"),
         "{stdout}"
@@ -2866,6 +2874,9 @@ fn cli_help_prints_the_usage_and_exits_zero() {
     assert!(stdout.contains("--ignore PATH"), "{stdout}");
     assert!(stdout.contains("--note TEXT"), "{stdout}");
     assert!(stdout.contains("--lease-epoch EPOCH"), "{stdout}");
+    // WS-S4: the checkpoint help carries the --json flag the
+    // slice adds, as the same mechanical consequence.
+    assert!(stdout.contains("--json"), "{stdout}");
     let output = Command::new(env!("CARGO_BIN_EXE_wayside"))
         .args(["restore", "--help"])
         .output()
@@ -3029,8 +3040,10 @@ fn cli_short_help_prints_the_usage_and_exits_zero_at_the_top_level() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     assert_eq!(output.status.code().unwrap_or(-1), 0, "{stdout}");
+    // WS-S4: the usage line carries the --version flag, as in
+    // the long help pin above.
     assert!(
-        stdout.starts_with("usage: wayside [-h] --store STORE"),
+        stdout.starts_with("usage: wayside [-h] [--version] --store STORE"),
         "{stdout}"
     );
     assert!(

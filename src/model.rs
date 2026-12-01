@@ -87,16 +87,61 @@ pub struct DatabaseComparison {
     pub standing: DatabaseStanding,
 }
 
-/// The outcome of comparing the recorded databases of two
-/// checkpoints of one session: the session, the two sequences
-/// in the order they were named, and one standing per database
-/// path recorded on either side, in path order.
+/// The standing of one recorded file in a full comparison
+/// (WS-41), judged on the recorded hash and size together,
+/// with the executable flag part of the standing only where
+/// both sides are /3 records and the flag differs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileComparison {
+    pub path: String,
+    pub standing: DatabaseStanding,
+}
+
+/// The standing of one env key in a full comparison (WS-41),
+/// judged on the recorded values. The standing names the key
+/// and never a value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvComparison {
+    pub key: String,
+    pub standing: DatabaseStanding,
+}
+
+/// The standing of the whole memory document in a full
+/// comparison (WS-41), judged on its recorded hash and size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryComparison {
+    pub standing: DatabaseStanding,
+}
+
+/// The standing of one recorded directory in a full
+/// comparison (WS-41): a fact about the record, which
+/// vouches for no stored byte.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectoryComparison {
+    pub path: String,
+    pub standing: DatabaseStanding,
+}
+
+/// The outcome of comparing two checkpoints: the two
+/// sessions and the two sequences in the order they were
+/// named, one standing per database path recorded on either
+/// side, in path order, and, where the comparison ran full
+/// (WS-41), the files and env and memory and directories
+/// sections beside the databases. A plain comparison names
+/// the one session in both session fields and carries the
+/// added sections empty, so its model stands as it stood
+/// before WS-41 wherever the sections are not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Comparison {
     pub session: String,
     pub first: i64,
+    pub second_session: String,
     pub second: i64,
     pub databases: Vec<DatabaseComparison>,
+    pub files: Vec<FileComparison>,
+    pub env: Vec<EnvComparison>,
+    pub memory: Option<MemoryComparison>,
+    pub directories: Vec<DirectoryComparison>,
 }
 
 /// The sequence and creation time list reports per checkpoint.
@@ -104,4 +149,39 @@ pub struct Comparison {
 pub struct CheckpointInfo {
     pub sequence: i64,
     pub created_at: String,
+}
+
+/// The outcome of one garbage collection (WS-38): the blobs
+/// examined in the store, the blobs kept because a /3 manifest
+/// references them, the blobs removed, the staging files
+/// removed, the bytes reclaimed over the removed blobs and
+/// staging files, and the foreign paths inside blobs that
+/// stood untouched, in path order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GcReport {
+    pub examined: u64,
+    pub kept: u64,
+    pub removed: u64,
+    pub staging_removed: u64,
+    pub bytes_reclaimed: u64,
+    pub foreign: Vec<String>,
+}
+
+/// The outcome of one prune (WS-39): the session pruned and
+/// the sequences removed, in sequence order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PruneReport {
+    pub session: String,
+    pub removed: Vec<i64>,
+}
+
+/// One session of the sessions listing (WS-40): its name, the
+/// count of its counted checkpoints, and its newest counted
+/// sequence where one stands, all from the sequence slots
+/// alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub name: String,
+    pub count: u64,
+    pub newest: Option<i64>,
 }
