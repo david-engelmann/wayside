@@ -24,7 +24,8 @@ pub enum Error {
 }
 
 impl Error {
-/// The process exit code the CLI reports for this error, 1 for the base error and 2 for every other variant.
+    /// The process exit code the CLI reports for this error, 1 for the
+    /// base error and 2 for every other variant.
     pub fn exit_code(&self) -> i32 {
         match self {
             Error::Wayside(_) => 1,
@@ -32,7 +33,7 @@ impl Error {
         }
     }
 
-/// The message text the error carries.
+    /// The message text the error carries.
     pub fn message(&self) -> &str {
         match self {
             Error::Wayside(message)
