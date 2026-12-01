@@ -443,8 +443,8 @@ fn checkpoint_inner(
     create_checkpoints_dir(store, session)?;
     // Assignment under the high-water mark of WS-39: the
     // greater of the mark and the standing derivation, the
-    // mark advancing past the assigned value before
-    // publication.
+    // mark advancing as the publication of the assigned
+    // value completes under the lock this call still holds.
     let sequence = assign_sequence(store, session, "the checkpoint")?;
     // The v3 write of WS-29: where the call requests v3 or
     // the store stands initialized, the checkpoint is written
