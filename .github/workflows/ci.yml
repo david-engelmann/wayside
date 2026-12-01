@@ -26,6 +26,8 @@ jobs:
         run: cargo fmt --check
       - name: Run the linter
         run: cargo clippy --all-targets -- -D warnings
+      - name: Verify crate packaging
+        run: cargo package --locked -p wayside
 
   cross-platform:
     strategy:
@@ -74,13 +76,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: "1.91.1"
-      - name: Build the binding and run the smoke test
+      - name: Typecheck the Python surface
         run: |
           python -m venv .venv-binding
           . .venv-binding/bin/activate
-          python -m pip install maturin==1.16.0 pytest==9.2.0
+          python -m pip install maturin==1.16.0 pytest==9.2.0 mypy==1.19.1 pyright==1.1.407
+          mypy --strict python/wayside tests/typecheck_wayside.py
+          pyright python/wayside tests/typecheck_wayside.py
+      - name: Build the binding and run the smoke test
+        run: |
+          . .venv-binding/bin/activate
           maturin develop --manifest-path bindings/Cargo.toml
           python -m pytest tests/test_binding_smoke.py
+      - name: Build the wheel and sdist and verify their entries
+        run: |
+          . .venv-binding/bin/activate
+          maturin build --release --manifest-path bindings/Cargo.toml --out dist
+          maturin sdist --manifest-path bindings/Cargo.toml --out dist
+          python - <<'PY'
+          import pathlib, tarfile, tomllib, zipfile
+          ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          wheels = list(pathlib.Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          for required in ("wayside/__init__.py", "wayside/__init__.pyi", "wayside/py.typed"):
+              assert required in names, f"missing {required} in wheel"
+          assert any(n.endswith("/LICENSE") or n == "LICENSE" for n in names), "missing LICENSE in wheel"
+          archives = list(pathlib.Path("dist").glob("*.tar.gz"))
+          assert len(archives) == 1, f"expected 1 sdist, found {archives}"
+          prefix = f"wayside-{ver}/"
+          with tarfile.open(archives[0], "r:gz") as tf:
+              tnames = set(tf.getnames())
+          for required in ("LICENSE", "Cargo.toml", "bindings/Cargo.toml", "pyproject.toml", "python/wayside/__init__.py", "python/wayside/__init__.pyi", "python/wayside/py.typed"):
+              assert prefix + required in tnames, f"missing {required} in sdist"
+          PY
 
   binding-matrix:
     strategy:
