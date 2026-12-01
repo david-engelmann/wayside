@@ -129,3 +129,14 @@ pub struct PruneReport {
     pub session: String,
     pub removed: Vec<i64>,
 }
+
+/// One session of the sessions listing (WS-40): its name, the
+/// count of its counted checkpoints, and its newest counted
+/// sequence where one stands, all from the sequence slots
+/// alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub name: String,
+    pub count: u64,
+    pub newest: Option<i64>,
+}

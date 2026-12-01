@@ -20,8 +20,8 @@ use std::process::ExitCode;
 
 use wayside::Error;
 
-const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune} ...";
-const COMMANDS: [&str; 10] = [
+const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...";
+const COMMANDS: [&str; 11] = [
     "checkpoint",
     "restore",
     "rewind",
@@ -32,16 +32,17 @@ const COMMANDS: [&str; 10] = [
     "compare",
     "gc",
     "prune",
+    "sessions",
 ];
 
 const MAIN_HELP: &str = "usage: wayside [-h] --store STORE
-               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune} ...
+               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...
 
 Checkpoint the working state of an agent session so it can be resumed, forked,
 or rewound after the process is gone.
 
 positional arguments:
-  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune}
+  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions}
     checkpoint          record a new checkpoint of a session
     restore             materialize one checkpoint into a target directory
     rewind              restore a checkpoint earlier than the newest one
@@ -52,6 +53,7 @@ positional arguments:
     compare             compare the recorded databases of two checkpoints
     gc                  collect the store's unreferenced blobs
     prune               delete counted checkpoints of a session
+    sessions            list the sessions of the store
 
 options:
   -h, --help            show this help message and exit
@@ -75,6 +77,7 @@ fn sub_usage(command: &str) -> &'static str {
         "compare" => "usage: wayside compare [-h] session first second",
         "gc" => "usage: wayside gc [-h] [--dry-run]",
         "prune" => "usage: wayside prune [-h] [--sequence SEQUENCE] [--keep-last N] session",
+        "sessions" => "usage: wayside sessions [-h]",
         _ => "usage: wayside show [-h] session sequence",
     }
 }
@@ -107,6 +110,9 @@ fn sub_help(command: &str) -> String {
         }
         "prune" => {
             "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit\n  --sequence SEQUENCE\n                   delete exactly the checkpoint of this sequence\n  --keep-last N\n                   keep the N newest counted checkpoints and delete\n                   every earlier counted one"
+        }
+        "sessions" => {
+            "options:\n  -h, --help   show this help message and exit"
         }
         _ => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit"
@@ -652,7 +658,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             MAIN_USAGE,
             "wayside",
             &format!(
-                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc', 'prune')",
+                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc', 'prune', 'sessions')",
                 wayside::py_repr(&command)
             ),
         ));
@@ -687,6 +693,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "compare" => parse_sub(&command, &rest, &[], &[], 3),
         "gc" => parse_sub(&command, &rest, &[], &["--dry-run"], 0),
         "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &[], 1),
+        "sessions" => parse_sub(&command, &rest, &[], &[], 0),
         _ => parse_sub(&command, &rest, &[], &[], 2),
     };
     let args = match parsed {
@@ -706,6 +713,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "compare" => require(&command, &args, &["session", "first", "second"], &[]),
         "gc" => require(&command, &args, &[], &[]),
         "prune" => require(&command, &args, &["session"], &[]),
+        "sessions" => require(&command, &args, &[], &[]),
         _ => require(&command, &args, &["session", "sequence"], &[]),
     };
     if let Err(failure) = required {
@@ -883,6 +891,18 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                         "{} recorded on checkpoint {second} only\n",
                         entry.path
                     )),
+                }
+            }
+            print_output(&text)?;
+        }
+        "sessions" => {
+            let mut text = String::new();
+            for info in wayside::list_sessions(&store)? {
+                match info.newest {
+                    Some(newest) => {
+                        text.push_str(&format!("{} {} {}\n", info.name, info.count, newest))
+                    }
+                    None => text.push_str(&format!("{} 0\n", info.name)),
                 }
             }
             print_output(&text)?;

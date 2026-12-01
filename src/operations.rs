@@ -20,6 +20,7 @@ use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
     DatabaseStanding, FileEntry, ForkRef, GcReport, Manifest, MemoryEntry, PruneReport,
+    SessionInfo,
 };
 use crate::store::{
     advance_mark, assign_sequence, check_session_links, create_checkpoints_dir, derived_sequence,
@@ -2560,6 +2561,44 @@ pub fn prune(store: &Path, session: &str, selection: PruneSelection) -> Result<P
         session: session.to_string(),
         removed: selected,
     })
+}
+
+/// List the sessions of the store (WS-40), in name order,
+/// each with the count of its counted checkpoints and its
+/// newest counted sequence, from the sequence slots alone.
+/// No manifest is loaded, so a damaged manifest cannot fail
+/// the listing, and no lock is taken and the high-water mark
+/// is never read. The census refuses the whole listing on a
+/// directory in the sessions directory whose name fails the
+/// session id rules, and ignores entries that do not stand
+/// as directories. A store root that does not stand at all
+/// refuses in the NotFound family.
+pub fn list_sessions(store: &Path) -> Result<Vec<SessionInfo>> {
+    match fs::symlink_metadata(store) {
+        Ok(_) => {}
+        Err(exc) if exc.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::NotFound(format!(
+                "the store at {} does not stand",
+                store.display()
+            )));
+        }
+        Err(exc) => {
+            return Err(Error::wayside(format!(
+                "the store at {} cannot be read, {exc}",
+                store.display()
+            )));
+        }
+    }
+    let mut result = Vec::new();
+    for name in sessions_census(store)? {
+        let slots = sequence_slots(store, &name);
+        result.push(SessionInfo {
+            count: slots.len() as u64,
+            newest: slots.last().map(|(sequence, _)| *sequence),
+            name,
+        });
+    }
+    Ok(result)
 }
 
 /// Return sequence and created_at for each published

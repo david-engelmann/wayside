@@ -9,7 +9,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use wayside::{
-    checkpoint, checkpoint_with_options, fork, gc, list_checkpoints, prune, show,
+    checkpoint, checkpoint_with_options, fork, gc, list_checkpoints, list_sessions, prune, show,
     verify_checkpoint, CheckpointOptions, Error, IngestSources, PruneSelection,
 };
 mod common;
@@ -798,6 +798,134 @@ fn cli_prune_prints_the_summary_and_refuses_bad_flag_combinations() {
     let out = run_cli(&store, &["prune", "alpha", "--sequence", "3"]);
     assert_eq!(out.status, 0, "stderr: {}", out.stderr);
     assert_eq!(out.stdout, "pruned session alpha checkpoints 3\n");
+}
+
+#[test]
+fn sessions_lists_in_name_order_with_counts_and_newest() {
+    let base = temp_dir("sessions-list");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "beta", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "beta", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "gamma", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "gamma", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "gamma", &state, Some(&env), b"memory").unwrap();
+    let listed = list_sessions(&store).unwrap();
+    let summary: Vec<(&str, u64, Option<i64>)> = listed
+        .iter()
+        .map(|info| (info.name.as_str(), info.count, info.newest))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("alpha", 1, Some(1)),
+            ("beta", 2, Some(2)),
+            ("gamma", 3, Some(3))
+        ]
+    );
+    let out = run_cli(&store, &["sessions"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "alpha 1 1\nbeta 2 2\ngamma 3 3\n");
+}
+
+#[test]
+fn sessions_prints_an_emptied_session_with_a_zero_count() {
+    let base = temp_dir("sessions-emptied");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    prune(&store, "alpha", PruneSelection::KeepLast(0)).unwrap();
+    let listed = list_sessions(&store).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].count, 0);
+    assert_eq!(listed[0].newest, None);
+    let out = run_cli(&store, &["sessions"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "alpha 0\n");
+}
+
+#[test]
+fn sessions_survives_a_damaged_manifest() {
+    let base = temp_dir("sessions-damaged");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    damage_manifest_text(&store, "alpha", 2, &|text| {
+        text[..text.len() / 2].to_string()
+    });
+    let listed = list_sessions(&store).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].count, 2,
+        "the count comes from the slots alone, no manifest loaded"
+    );
+    assert_eq!(listed[0].newest, Some(2));
+}
+
+#[test]
+fn sessions_refuses_an_invalidly_named_directory_and_ignores_files() {
+    let base = temp_dir("sessions-census");
+    let store = base.join("store");
+    let state = make_state(&base.join("state"), &[("work.txt", b"one")]);
+    let env = env_of(&[("K", "V")]);
+    checkpoint(&store, "alpha", &state, Some(&env), b"memory").unwrap();
+    let sessions_dir = store.join("sessions");
+    fs::write(sessions_dir.join("notes.txt"), b"foreign").unwrap();
+    let listed = list_sessions(&store).unwrap();
+    assert_eq!(listed.len(), 1, "a foreign file is ignored, not listed");
+    fs::create_dir_all(sessions_dir.join("not a session")).unwrap();
+    let error = expect_error(list_sessions(&store));
+    match &error {
+        Error::Corrupt(message) => {
+            assert!(
+                message.contains("not a session") && message.contains("corrupt"),
+                "the refusal names the directory as corrupt store state: {message}"
+            );
+        }
+        other => panic!("an invalidly named directory must refuse as Corrupt, got {other:?}"),
+    }
+    // The sweep shares the census and refuses the same way,
+    // once blobs stand and the sweep has a live set to build.
+    checkpoint_v3(&store, "beta", &state, b"memory");
+    let error = expect_error(gc(&store, false));
+    match &error {
+        Error::Corrupt(_) => {}
+        other => panic!("gc shares the census refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn sessions_on_a_missing_store_root_is_not_found() {
+    let base = temp_dir("sessions-missing");
+    let store = base.join("no-such-store");
+    let error = expect_error(list_sessions(&store));
+    match &error {
+        Error::NotFound(message) => {
+            assert!(
+                message.contains("does not stand"),
+                "the refusal is the NotFound family: {message}"
+            );
+        }
+        other => panic!("a missing store root must refuse as NotFound, got {other:?}"),
+    }
+    let out = run_cli(&store, &["sessions"]);
+    assert_ne!(out.status, 0);
+}
+
+#[test]
+fn sessions_on_a_store_with_no_sessions_lists_nothing() {
+    let base = temp_dir("sessions-empty");
+    let store = base.join("store");
+    fs::create_dir_all(&store).unwrap();
+    assert!(list_sessions(&store).unwrap().is_empty());
+    let out = run_cli(&store, &["sessions"]);
+    assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+    assert_eq!(out.stdout, "");
 }
 
 #[cfg(unix)]
