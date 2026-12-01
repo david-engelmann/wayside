@@ -26,7 +26,7 @@ class DatabaseMemberDict(_PayloadEntryRequired, total=False):
 
 class DatabaseDict(TypedDict):
     bundle_sha256: str
-    members: list[DatabaseMemberDict]
+    members: List[DatabaseMemberDict]
     path: str
 
 class ForkedFromDict(TypedDict):
@@ -35,10 +35,10 @@ class ForkedFromDict(TypedDict):
 
 class _ManifestRequired(TypedDict):
     created_at: str
-    databases: list[DatabaseDict]
-    directories: list[str]
+    databases: List[DatabaseDict]
+    directories: List[str]
     env: dict[str, str]
-    files: list[FileEntryDict]
+    files: List[FileEntryDict]
     forked_from: ForkedFromDict | None
     format: str
     memory: MemoryDict
@@ -61,7 +61,7 @@ class ComparisonDict(TypedDict):
     session: str
     first: int
     second: int
-    databases: list[DatabaseStandingDict]
+    databases: List[DatabaseStandingDict]
 
 class WaysideError(Exception): ...
 class RefusalError(WaysideError): ...
@@ -76,7 +76,7 @@ def checkpoint(
     state: StrPath,
     env: dict[str, str] | None = None,
     memory: bytes | None = None,
-    databases: list[str] | None = None,
+    databases: List[str] | None = None,
 ) -> ManifestDict: ...
 def restore(
     store: StrPath, session: str, sequence: int, target: StrPath
@@ -87,7 +87,7 @@ def rewind(
 def fork(
     store: StrPath, session: str, sequence: int, new_session: str
 ) -> ManifestDict: ...
-def list(store: StrPath, session: str) -> list[CheckpointInfoDict]: ...
+def list(store: StrPath, session: str) -> List[CheckpointInfoDict]: ...
 def show(store: StrPath, session: str, sequence: int) -> ManifestDict: ...
 def verify(store: StrPath, session: str, sequence: int) -> ManifestDict: ...
 def compare(
