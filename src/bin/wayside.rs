@@ -74,7 +74,7 @@ fn sub_usage(command: &str) -> &'static str {
         "fork" => "usage: wayside fork [-h] session sequence new_session",
         "list" => "usage: wayside list [-h] session",
         "verify" => "usage: wayside verify [-h] [--strict] session sequence",
-        "compare" => "usage: wayside compare [-h] session first second",
+        "compare" => "usage: wayside compare [-h] [--full] session first second",
         "gc" => "usage: wayside gc [-h] [--dry-run]",
         "prune" => "usage: wayside prune [-h] [--sequence SEQUENCE] [--keep-last N] session",
         "sessions" => "usage: wayside sessions [-h]",
@@ -91,7 +91,7 @@ fn sub_help(command: &str) -> String {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --strict     recompute and check every database bundle digest"
         }
         "compare" => {
-            "positional arguments:\n  session\n  first\n  second\n\noptions:\n  -h, --help   show this help message and exit"
+            "positional arguments:\n  session\n  first\n  second\n\n  Two targets may stand in place of the three positionals, each\n  a session and a sequence joined by a colon, to compare across\n  sessions.\n\noptions:\n  -h, --help   show this help message and exit\n  --full       also compare the recorded files and env and memory\n                   and directories of the two checkpoints"
         }
         "restore" => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help       show this help message and exit\n  --target TARGET  the target directory to write into\n  --overwrite      write into a populated target directory, exchanging\n                   entries under the two phase protocol of the contract\n  --preserve PATH  keep the target entry at PATH and everything below\n                   it untouched, repeatable\n  --env-out PATH   write the recorded env pairs to PATH instead of into\n                   the restored tree\n  --memory-out PATH\n                   write the recorded memory document to PATH instead\n                   of into the restored tree"
@@ -428,6 +428,42 @@ fn keep_last_arg(text: &str) -> Result<u64, Error> {
     }
 }
 
+/// One cross-session compare target (WS-41): a session and a
+/// sequence joined by a colon, each part judged by its
+/// standing grammar, both refusing in the InvalidName family.
+fn colon_target(text: &str) -> Result<(String, i64), Error> {
+    let (session, sequence) = text.split_once(':').ok_or_else(|| {
+        Error::InvalidName(format!(
+            "invalid compare target {}, use a session and a sequence joined by a colon",
+            wayside::py_repr(text)
+        ))
+    })?;
+    wayside::validate_session_id(session)?;
+    Ok((session.to_string(), sequence_arg(sequence)?))
+}
+
+/// Render one standing line of a comparison: the section
+/// prefix, the path or key, and the standing, with the
+/// only-side forms naming the side's label.
+fn standing_line(
+    prefix: &str,
+    name: &str,
+    standing: &wayside::DatabaseStanding,
+    first_label: &str,
+    second_label: &str,
+) -> String {
+    match standing {
+        wayside::DatabaseStanding::Equal => format!("{prefix}{name} equal\n"),
+        wayside::DatabaseStanding::Different => format!("{prefix}{name} different\n"),
+        wayside::DatabaseStanding::OnlyFirst => {
+            format!("{prefix}{name} recorded on {first_label} only\n")
+        }
+        wayside::DatabaseStanding::OnlySecond => {
+            format!("{prefix}{name} recorded on {second_label} only\n")
+        }
+    }
+}
+
 fn lease_epoch_arg(text: &str) -> Result<i128, Error> {
     python_int_wide(text).ok_or_else(|| {
         Error::InvalidName(format!(
@@ -663,6 +699,24 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             ),
         ));
     }
+    // Compare alone varies its arity (WS-41): three
+    // positionals for the standing same-session form, or two
+    // colon targets for the cross-session form. The form is
+    // chosen by counting the positional-shaped tokens, the
+    // subcommand carrying no value options of its own whose
+    // values could be miscounted.
+    let compare_colon = command == "compare" && {
+        let mut count = 0usize;
+        let mut after_separator = false;
+        for token in &rest {
+            if !after_separator && token == "--" {
+                after_separator = true;
+            } else if after_separator || !is_option_like(token) {
+                count += 1;
+            }
+        }
+        count == 2
+    };
     let parsed = match command.as_str() {
         "checkpoint" => parse_sub(
             &command,
@@ -690,7 +744,13 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "fork" => parse_sub(&command, &rest, &[], &[], 3),
         "list" => parse_sub(&command, &rest, &[], &[], 1),
         "verify" => parse_sub(&command, &rest, &[], &["--strict"], 2),
-        "compare" => parse_sub(&command, &rest, &[], &[], 3),
+        "compare" => parse_sub(
+            &command,
+            &rest,
+            &[],
+            &["--full"],
+            if compare_colon { 2 } else { 3 },
+        ),
         "gc" => parse_sub(&command, &rest, &[], &["--dry-run"], 0),
         "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &[], 1),
         "sessions" => parse_sub(&command, &rest, &[], &[], 0),
@@ -710,7 +770,13 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             &[],
         ),
         "list" => require(&command, &args, &["session"], &[]),
-        "compare" => require(&command, &args, &["session", "first", "second"], &[]),
+        "compare" => {
+            if compare_colon {
+                require(&command, &args, &["first", "second"], &[])
+            } else {
+                require(&command, &args, &["session", "first", "second"], &[])
+            }
+        }
         "gc" => require(&command, &args, &[], &[]),
         "prune" => require(&command, &args, &["session"], &[]),
         "sessions" => require(&command, &args, &[], &[]),
@@ -871,26 +937,87 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             ))?;
         }
         "compare" => {
-            let first = sequence_arg(&args.positionals[1])?;
-            let second = sequence_arg(&args.positionals[2])?;
-            let comparison = wayside::compare_checkpoints(&store, &session, first, second)?;
+            let full = args.has_flag("--full");
+            let (comparison, first_label, second_label) = if compare_colon {
+                let (first_session, first) = colon_target(&args.positionals[0])?;
+                let (second_session, second) = colon_target(&args.positionals[1])?;
+                let comparison = wayside::compare_sessions(
+                    &store,
+                    &first_session,
+                    first,
+                    &second_session,
+                    second,
+                    full,
+                )?;
+                (
+                    comparison,
+                    format!("{first_session}:{first}"),
+                    format!("{second_session}:{second}"),
+                )
+            } else {
+                let first = sequence_arg(&args.positionals[1])?;
+                let second = sequence_arg(&args.positionals[2])?;
+                let comparison = if full {
+                    wayside::compare_checkpoints_full(&store, &session, first, second)?
+                } else {
+                    wayside::compare_checkpoints(&store, &session, first, second)?
+                };
+                (
+                    comparison,
+                    format!("checkpoint {first}"),
+                    format!("checkpoint {second}"),
+                )
+            };
             let mut text = String::new();
+            if full {
+                for entry in &comparison.files {
+                    text.push_str(&standing_line(
+                        "file ",
+                        &entry.path,
+                        &entry.standing,
+                        &first_label,
+                        &second_label,
+                    ));
+                }
+            }
             for entry in &comparison.databases {
-                match entry.standing {
-                    wayside::DatabaseStanding::Equal => {
-                        text.push_str(&format!("{} equal\n", entry.path))
+                text.push_str(&standing_line(
+                    "",
+                    &entry.path,
+                    &entry.standing,
+                    &first_label,
+                    &second_label,
+                ));
+            }
+            if full {
+                for entry in &comparison.env {
+                    text.push_str(&standing_line(
+                        "env ",
+                        &entry.key,
+                        &entry.standing,
+                        &first_label,
+                        &second_label,
+                    ));
+                }
+                if let Some(memory) = &comparison.memory {
+                    match memory.standing {
+                        wayside::DatabaseStanding::Equal => {
+                            text.push_str("memory equal\n")
+                        }
+                        wayside::DatabaseStanding::Different => {
+                            text.push_str("memory different\n")
+                        }
+                        _ => {}
                     }
-                    wayside::DatabaseStanding::Different => {
-                        text.push_str(&format!("{} different\n", entry.path))
-                    }
-                    wayside::DatabaseStanding::OnlyFirst => text.push_str(&format!(
-                        "{} recorded on checkpoint {first} only\n",
-                        entry.path
-                    )),
-                    wayside::DatabaseStanding::OnlySecond => text.push_str(&format!(
-                        "{} recorded on checkpoint {second} only\n",
-                        entry.path
-                    )),
+                }
+                for entry in &comparison.directories {
+                    text.push_str(&standing_line(
+                        "directory ",
+                        &entry.path,
+                        &entry.standing,
+                        &first_label,
+                        &second_label,
+                    ));
                 }
             }
             print_output(&text)?;

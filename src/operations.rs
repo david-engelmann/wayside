@@ -19,8 +19,8 @@ use crate::helpers::{
 use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
-    DatabaseStanding, FileEntry, ForkRef, GcReport, Manifest, MemoryEntry, PruneReport,
-    SessionInfo,
+    DatabaseStanding, DirectoryComparison, EnvComparison, FileComparison, FileEntry, ForkRef,
+    GcReport, Manifest, MemoryComparison, MemoryEntry, PruneReport, SessionInfo,
 };
 use crate::store::{
     advance_mark, assign_sequence, check_session_links, create_checkpoints_dir, derived_sequence,
@@ -2668,11 +2668,49 @@ pub fn compare_checkpoints(
     first: i64,
     second: i64,
 ) -> Result<Comparison> {
-    validate_session_id(session)?;
+    compare_impl(store, session, first, session, second, false)
+}
+
+/// Compare two checkpoints of one session in full (WS-41):
+/// the databases of WS-18 and the files and env and memory
+/// and directories sections, every fact from the two
+/// manifests alone.
+pub fn compare_checkpoints_full(
+    store: &Path,
+    session: &str,
+    first: i64,
+    second: i64,
+) -> Result<Comparison> {
+    compare_impl(store, session, first, session, second, true)
+}
+
+/// Compare two checkpoints standing in either session
+/// (WS-41), plainly or in full.
+pub fn compare_sessions(
+    store: &Path,
+    first_session: &str,
+    first: i64,
+    second_session: &str,
+    second: i64,
+    full: bool,
+) -> Result<Comparison> {
+    compare_impl(store, first_session, first, second_session, second, full)
+}
+
+fn compare_impl(
+    store: &Path,
+    first_session: &str,
+    first: i64,
+    second_session: &str,
+    second: i64,
+    full: bool,
+) -> Result<Comparison> {
+    validate_session_id(first_session)?;
+    validate_session_id(second_session)?;
     validate_sequence(first)?;
     validate_sequence(second)?;
-    let first_manifest = load_manifest(store, session, first)?;
-    let second_manifest = load_manifest(store, session, second)?;
+    let first_manifest = load_manifest(store, first_session, first)?;
+    let second_manifest = load_manifest(store, second_session, second)?;
     let first_digests: BTreeMap<&str, &str> = first_manifest
         .databases
         .iter()
@@ -2706,10 +2744,138 @@ pub fn compare_checkpoints(
             }
         })
         .collect();
-    Ok(Comparison {
-        session: session.to_string(),
+    let mut comparison = Comparison {
+        session: first_session.to_string(),
         first,
+        second_session: second_session.to_string(),
         second,
         databases,
-    })
+        files: Vec::new(),
+        env: Vec::new(),
+        memory: None,
+        directories: Vec::new(),
+    };
+    if !full {
+        return Ok(comparison);
+    }
+    // The full sections of WS-41, from the two manifests
+    // alone.
+    let first_v3 = manifest_is_v3(&first_manifest);
+    let second_v3 = manifest_is_v3(&second_manifest);
+    let first_files: BTreeMap<&str, &FileEntry> = first_manifest
+        .files
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let second_files: BTreeMap<&str, &FileEntry> = second_manifest
+        .files
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let mut file_paths: Vec<&str> = first_files.keys().copied().collect();
+    for path in second_files.keys() {
+        if !first_files.contains_key(path) {
+            file_paths.push(path);
+        }
+    }
+    file_paths.sort_unstable();
+    comparison.files = file_paths
+        .iter()
+        .map(|path| {
+            let standing = match (first_files.get(path), second_files.get(path)) {
+                (Some(left), Some(right)) => {
+                    // The executable flag is part of the
+                    // standing only where both sides are /3
+                    // records, the one field whose meaning is
+                    // format-bound (WS-41).
+                    let flag_differs =
+                        first_v3 && second_v3 && left.executable != right.executable;
+                    if left.sha256 == right.sha256 && left.size == right.size && !flag_differs {
+                        DatabaseStanding::Equal
+                    } else {
+                        DatabaseStanding::Different
+                    }
+                }
+                (Some(_), None) => DatabaseStanding::OnlyFirst,
+                (None, Some(_)) => DatabaseStanding::OnlySecond,
+                (None, None) => DatabaseStanding::Equal,
+            };
+            FileComparison {
+                path: path.to_string(),
+                standing,
+            }
+        })
+        .collect();
+    let mut keys: Vec<&str> = first_manifest.env.keys().map(|key| key.as_str()).collect();
+    for key in second_manifest.env.keys() {
+        if !first_manifest.env.contains_key(key) {
+            keys.push(key.as_str());
+        }
+    }
+    keys.sort_unstable();
+    comparison.env = keys
+        .iter()
+        .map(|key| {
+            let standing = match (
+                first_manifest.env.get(*key),
+                second_manifest.env.get(*key),
+            ) {
+                (Some(left), Some(right)) if left == right => DatabaseStanding::Equal,
+                (Some(_), Some(_)) => DatabaseStanding::Different,
+                (Some(_), None) => DatabaseStanding::OnlyFirst,
+                (None, Some(_)) => DatabaseStanding::OnlySecond,
+                (None, None) => DatabaseStanding::Equal,
+            };
+            EnvComparison {
+                key: key.to_string(),
+                standing,
+            }
+        })
+        .collect();
+    comparison.memory = Some(MemoryComparison {
+        standing: if first_manifest.memory.sha256 == second_manifest.memory.sha256
+            && first_manifest.memory.size == second_manifest.memory.size
+        {
+            DatabaseStanding::Equal
+        } else {
+            DatabaseStanding::Different
+        },
+    });
+    let first_dirs: BTreeSet<&str> = first_manifest
+        .directories
+        .iter()
+        .map(|path| path.as_str())
+        .collect();
+    let second_dirs: BTreeSet<&str> = second_manifest
+        .directories
+        .iter()
+        .map(|path| path.as_str())
+        .collect();
+    let mut dir_paths: Vec<&str> = first_dirs.iter().copied().collect();
+    for path in second_dirs.iter() {
+        if !first_dirs.contains(path) {
+            dir_paths.push(path);
+        }
+    }
+    dir_paths.sort_unstable();
+    comparison.directories = dir_paths
+        .iter()
+        .map(|path| {
+            // A directory standing is a fact about the record
+            // and vouches for no stored byte (WS-41), so a
+            // path recorded on both sides stands equal and
+            // the standing is never Different.
+            let standing = match (first_dirs.contains(path), second_dirs.contains(path)) {
+                (true, true) => DatabaseStanding::Equal,
+                (true, false) => DatabaseStanding::OnlyFirst,
+                (false, true) => DatabaseStanding::OnlySecond,
+                (false, false) => DatabaseStanding::Equal,
+            };
+            DirectoryComparison {
+                path: path.to_string(),
+                standing,
+            }
+        })
+        .collect();
+    Ok(comparison)
 }
