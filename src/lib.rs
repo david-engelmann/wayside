@@ -8,6 +8,10 @@
 //! holds an exclusive flock on the lock file across the whole
 //! read and assign and write and rename, so racing processes
 //! cannot reuse a sequence number or interleave a publication. A
+//! writer that stages blobs also holds a shared lock on a second
+//! lock file at the store root while it stages, and garbage
+//! collection holds that file exclusive while it sweeps, so a
+//! sweep never runs against a live writer's staging (WS-37). A
 //! checkpoint is assembled under a temporary name and renamed
 //! into place only when it is complete, and it is never modified
 //! afterwards.
@@ -41,6 +45,8 @@ pub const FORMAT_V3: &str = "wayside-checkpoint/3";
 /// an unbounded lock hold against every other writer.
 pub const BUNDLE_BOUND: u64 = 268435456;
 const LOCK_NAME: &str = "wayside.lock";
+const BLOBS_LOCK_NAME: &str = "wayside-blobs.lock";
+const NEXT_SEQUENCE_NAME: &str = "next_sequence";
 const SESSIONS_NAME: &str = "sessions";
 const CHECKPOINTS_NAME: &str = "checkpoints";
 const MANIFEST_NAME: &str = "manifest.json";

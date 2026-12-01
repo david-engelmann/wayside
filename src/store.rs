@@ -7,7 +7,10 @@ use crate::helpers::{hex_lowercase, path_is_link_or_reparse, sha256_hex};
 use crate::manifest::{corrupt, validate_manifest};
 use crate::model::Manifest;
 use crate::reader::{duplicate_key_of, StrictValue};
-use crate::{CHECKPOINTS_NAME, FILES_NAME, LOCK_NAME, MANIFEST_NAME, MEMORY_NAME, SESSIONS_NAME};
+use crate::{
+    BLOBS_LOCK_NAME, CHECKPOINTS_NAME, FILES_NAME, LOCK_NAME, MANIFEST_NAME, MEMORY_NAME,
+    SESSIONS_NAME,
+};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
@@ -182,7 +185,21 @@ fn is_nofollow_error(err: &io::Error) -> bool {
 /// sharing and verify post-lock that no reparse point stands at
 /// wayside.lock.
 pub(crate) fn locked(root: &Path) -> Result<StoreLock> {
-    let lock_path = root.join(LOCK_NAME);
+    locked_named(root, LOCK_NAME, "the lock file", false)
+}
+
+/// Take the blobs lock (WS-37) in shared mode where `shared`
+/// stands and in exclusive mode otherwise, through the same
+/// verified form as the store lock. The store lock is always
+/// taken first by the caller, so the acquisition order is the
+/// store lock then the blobs lock on every path that takes
+/// both.
+pub(crate) fn locked_blobs(root: &Path, shared: bool) -> Result<StoreLock> {
+    locked_named(root, BLOBS_LOCK_NAME, "the blobs lock file", shared)
+}
+
+fn locked_named(root: &Path, lock_name: &str, label: &str, shared: bool) -> Result<StoreLock> {
+    let lock_path = root.join(lock_name);
     let open_err = |exc: io::Error| {
         Error::wayside(format!(
             "the store at {} cannot be opened, {exc}",
@@ -191,13 +208,13 @@ pub(crate) fn locked(root: &Path) -> Result<StoreLock> {
     };
     fs::create_dir_all(root).map_err(open_err)?;
     for _ in 0..16 {
-        if let Some(lock) = lock_attempt(root, &lock_path)? {
+        if let Some(lock) = lock_attempt(root, &lock_path, label, shared)? {
             return Ok(lock);
         }
     }
-    Err(open_err(io::Error::other(
-        "wayside.lock changed repeatedly while acquiring the lock",
-    )))
+    Err(open_err(io::Error::other(format!(
+        "{lock_name} changed repeatedly while acquiring the lock"
+    ))))
 }
 
 /// One attempt at the store lock in the shape locked retries.
@@ -209,7 +226,12 @@ pub(crate) fn locked(root: &Path) -> Result<StoreLock> {
 /// as it now stands, and Err for every refusal: a link or
 /// reparse point at the lock name, an open or metadata
 /// failure, or a link standing at the name after the lock.
-fn lock_attempt(root: &Path, lock_path: &Path) -> Result<Option<StoreLock>> {
+fn lock_attempt(
+    root: &Path,
+    lock_path: &Path,
+    label: &str,
+    shared: bool,
+) -> Result<Option<StoreLock>> {
     let open_err = |exc: io::Error| {
         Error::wayside(format!(
             "the store at {} cannot be opened, {exc}",
@@ -218,7 +240,7 @@ fn lock_attempt(root: &Path, lock_path: &Path) -> Result<Option<StoreLock>> {
     };
     let link_err = || {
         Error::Corrupt(format!(
-            "the store is corrupt, the lock file at {} is a symbolic link, \
+            "the store is corrupt, {label} at {} is a symbolic link, \
              and the store holds only real directories and regular files",
             lock_path.display()
         ))
@@ -253,7 +275,11 @@ fn lock_attempt(root: &Path, lock_path: &Path) -> Result<Option<StoreLock>> {
             return Err(open_err(err));
         }
     };
-    file.lock().map_err(open_err)?;
+    if shared {
+        file.lock_shared().map_err(open_err)?;
+    } else {
+        file.lock().map_err(open_err)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

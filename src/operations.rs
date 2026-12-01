@@ -22,7 +22,7 @@ use crate::model::{
     DatabaseStanding, FileEntry, ForkRef, Manifest, MemoryEntry,
 };
 use crate::store::{
-    check_session_links, create_checkpoints_dir, load_manifest, locked, no_checkpoint,
+    check_session_links, create_checkpoints_dir, load_manifest, locked, locked_blobs, no_checkpoint,
     now_isoformat, published_directory_sequences, published_sequences, read_verified,
     read_verified_paths, require_session, verify_payloads,
 };
@@ -405,6 +405,17 @@ fn checkpoint_inner(
     // branches on, so the proof below and the write follow
     // one standing.
     let write_v3 = v3_requested || store_is_v3_initialized(store);
+    // The dual lock of WS-37: a /3 write additionally holds
+    // the blobs lock in shared mode from here, before its
+    // first blob staging, until this call returns after
+    // publication, so a garbage collection holding the blobs
+    // lock exclusive never sweeps a live writer's staging. A
+    // /1 or /2 write stages no blobs and takes no second lock.
+    let _blobs_lock = if write_v3 {
+        Some(locked_blobs(store, true)?)
+    } else {
+        None
+    };
     // The two pass proof of WS-13, under the store lock: read
     // every bundle twice and refuse a bundle whose readings
     // disagree, before any sequence is assigned. The proof
@@ -2259,6 +2270,15 @@ pub fn fork(
     // already stand in the store, deduplication being
     // store-wide, so nothing is copied for one.
     let write_v3 = store_is_v3_initialized(store) || manifest_is_v3(&manifest);
+    // The dual lock of WS-37, as at the checkpoint seat: a
+    // fork that writes /3 or ingests into the blob store
+    // holds the blobs lock in shared mode from before its
+    // first blob staging until publication completes.
+    let _blobs_lock = if write_v3 {
+        Some(locked_blobs(store, true)?)
+    } else {
+        None
+    };
     if write_v3 && !manifest_is_v3(&manifest) {
         for (_, data) in &entries {
             store_blob_bytes(store, data)?;
