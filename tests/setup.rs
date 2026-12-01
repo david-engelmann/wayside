@@ -760,12 +760,21 @@ fn release_workflow_holds(text: &str) -> Result<(), String> {
         "packages: write",
         "password: ${{ github.token }}",
         "ghcr.io/david-engelmann/wayside",
-        "docker/build-push-action@",
+        "Resolve container image tags",
+        "docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130",
+        "docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f",
+        "docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9",
+        "docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8",
         "platforms: linux/amd64,linux/arm64",
     ] {
         if !publish_docker.contains(seat) {
             return Err(format!("publish-docker job missing seat: {seat}"));
         }
+    }
+    if publish_docker.contains("docker/metadata-action") {
+        return Err(
+            "publish-docker job derives its image tags through the metadata action".to_string(),
+        );
     }
 
     let publish_crates = release_job_block(text, "publish-crates")
@@ -891,7 +900,9 @@ fn release_workflow_carries_its_load_bearing_seats() {
     // permission deletion or elevation, a dropped tag gate,
     // a dropped checkout hygiene seat, an unpinned toolchain,
     // a dropped binary target, a coupled release job graph,
-    // and dropped verify seats.
+    // dropped verify seats, a dropped docker setup step, an
+    // unpinned docker action, a metadata derived tag set, and
+    // a renamed tag resolution step.
     let no_top_perms = text.replacen("permissions:\n  contents: read\n", "", 1);
     assert!(release_workflow_holds(&no_top_perms).is_err());
     let write_top_perms = text.replacen(
@@ -915,6 +926,23 @@ fn release_workflow_carries_its_load_bearing_seats() {
         "password: ${{ secrets.GHCR_TOKEN }}",
     );
     assert!(release_workflow_holds(&stored_secret_login).is_err());
+    let dropped_buildx = text.replace(
+        "      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3\n",
+        "",
+    );
+    assert!(release_workflow_holds(&dropped_buildx).is_err());
+    let unpinned_login = text.replace(
+        "docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9",
+        "docker/login-action@v3",
+    );
+    assert!(release_workflow_holds(&unpinned_login).is_err());
+    let metadata_derived = text.replace(
+        "docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130",
+        "docker/metadata-action@v5",
+    );
+    assert!(release_workflow_holds(&metadata_derived).is_err());
+    let renamed_resolve = text.replace("Resolve container image tags", "Resolve tags");
+    assert!(release_workflow_holds(&renamed_resolve).is_err());
     let no_skip_existing = text.replace("skip-existing: true", "skip-existing: false");
     assert!(release_workflow_holds(&no_skip_existing).is_err());
     let unpinned_maturin = text.replace(
