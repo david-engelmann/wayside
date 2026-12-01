@@ -7,6 +7,9 @@ venv/
 dist/
 build/
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
+.venv-binding/
 *.so
 .env
 target/

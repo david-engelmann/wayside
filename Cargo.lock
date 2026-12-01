@@ -60,6 +60,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "codepoint_scan"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "core-foundation-sys"
 version = "0.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -491,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "wayside"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "getrandom",
@@ -503,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "wayside-bindings"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "pyo3",
  "wayside",

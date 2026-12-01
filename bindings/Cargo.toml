@@ -1,13 +1,18 @@
 [package]
 name = "wayside-bindings"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
+rust-version = "1.89"
+publish = false
 description = "The thin Python binding over the wayside crate, carrying no logic of its own"
 license = "MIT"
 
 [lib]
 name = "wayside"
 crate-type = ["cdylib", "rlib"]
+
+[features]
+extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 wayside-core = { package = "wayside", path = ".." }

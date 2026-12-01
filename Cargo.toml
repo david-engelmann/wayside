@@ -1,15 +1,36 @@
 [workspace]
-members = [".", "bindings"]
-default-members = ["."]
+members = [".", "crates/codepoint_scan", "bindings"]
+default-members = [".", "crates/codepoint_scan"]
 resolver = "2"
 
 [package]
 name = "wayside"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.89"
+default-run = "wayside"
 description = "Checkpointing for agent sessions that snapshots the full working state of files, env, agent memory, and declared database bundles, so any run can resume, fork, or rewind."
 license = "MIT"
+readme = "README.md"
+repository = "https://github.com/david-engelmann/wayside"
+homepage = "https://github.com/david-engelmann/wayside"
+documentation = "https://docs.rs/wayside"
+keywords = ["checkpointing", "sessions", "agents", "snapshots", "backup"]
+categories = ["command-line-utilities", "development-tools", "filesystem"]
+exclude = [
+    "AGENTS.md",
+    "CONTRACT.md",
+    "ROADMAP.md",
+    "CHANGELOG.md",
+    "Dockerfile",
+    ".dockerignore",
+    "pyproject.toml",
+    "bindings/**",
+    "crates/**",
+    "python/**",
+    "tests/**",
+    ".github/**",
+]
 
 [lib]
 name = "wayside"
@@ -18,10 +39,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "wayside"
 path = "src/bin/wayside.rs"
-
-[[bin]]
-name = "codepoint_scan"
-path = "src/bin/codepoint_scan.rs"
 
 [dependencies]
 serde = "1"
@@ -32,3 +49,14 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[profile.release]
+strip = "symbols"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/wayside-v{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"

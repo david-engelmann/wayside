@@ -1,0 +1,12 @@
+[package]
+name = "codepoint_scan"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Internal codepoint scanner for the wayside workspace"
+license = "MIT"
+repository = "https://github.com/david-engelmann/wayside"
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

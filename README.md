@@ -54,7 +54,31 @@ Wayside is one local binary backed by a Rust library, with a thin Python binding
 
 ## Install
 
-Wayside builds from source with Cargo. Clone the repo and install the binary onto your path.
+Install the `wayside` binary from crates.io.
+
+```
+cargo install wayside
+```
+
+Or install a prebuilt binary release with cargo-binstall, which downloads the matching GitHub release archive instead of compiling.
+
+```
+cargo binstall wayside
+```
+
+The Python package installs from PyPI the same way.
+
+```
+pip install wayside
+```
+
+The container image runs the tool with a checkpoint store and a state directory mounted in.
+
+```
+docker run --rm -v "$PWD:/work" ghcr.io/david-engelmann/wayside --help
+```
+
+To build from source instead, clone the repo and install the binary onto your path.
 
 ```
 git clone https://github.com/david-engelmann/wayside.git
@@ -62,7 +86,7 @@ cd wayside
 cargo install --path . --bin wayside
 ```
 
-The install puts the wayside binary in the Cargo bin directory. On a default install that directory is ~/.cargo/bin, and it must stand on your PATH for the wayside command to resolve. The command names the wayside binary alone, because the repo also builds a codepoint_scan helper for its own gate and the install is for the tool itself.
+The install puts the wayside binary in the Cargo bin directory. On a default install that directory is ~/.cargo/bin, and it must stand on your PATH for the wayside command to resolve. The command names the wayside binary alone, because the repo builds its codepoint_scan helper in its own unpublished workspace crate for its own gate and the install is for the tool itself.
 
 ## Quickstart
 
@@ -285,7 +309,7 @@ wayside completions bash
 
 ### The Python binding
 
-The binding wraps the same library for Python callers. It exposes eight operations, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The maintenance and widened inspection commands, gc and prune and sessions and the full and cross-session compare, stand on the command line and the Rust library only, so a Python caller's store maintenance stays a command line act. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root.
+The binding wraps the same library for Python callers. It exposes eight operations, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The maintenance and widened inspection commands, gc and prune and sessions and the full and cross-session compare, stand on the command line and the Rust library only, so a Python caller's store maintenance stays a command line act. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root, where the root pyproject.toml carries the packaging metadata and the package itself stands at python/wayside with its PEP 561 marker and its strict type stub.
 
 ```
 python3 -m venv .venv
@@ -329,7 +353,7 @@ Every operation works today from the command line, and the eight standing operat
 
 The limits are stated in the contract and hold in the code. One bundle's standing members may not sum past 268435456 bytes. A bundle's -shm companion is never recorded. Wayside snapshots no database reached through a connection, no file outside the state directory, and no state that lives only inside a running process. It builds no dump or load tooling, no compression, no encryption, and no cross-machine sync, and it runs no daemon and no watcher. A reader written against the wayside-checkpoint/1 format refuses a /2 manifest as corrupt before any byte is placed.
 
-The contract lives in CONTRACT.md. Obligations S1 to S5 stand as the setup record. Obligations WS-1 to WS-10 state the checkpoint store, and WS-11 to WS-19 state the database bundle slice, and WS-20 to WS-24 state the empty directories amendment, and WS-25 states cross-platform path and case safety, sequence slot integrity, durable standard library store locking, and strict bundle verification, and WS-26 to WS-28 state round-trip resume and crash-safe overwrite, and WS-29 to WS-36 state the content-addressed store and Copy-on-Write materialization, and WS-37 to WS-44 state the dual lock, garbage collection, pruning, the sessions listing, the widened comparison, structured output, completions, and the limits of that slice.
+The contract lives in CONTRACT.md. Obligations S1 to S5 stand as the setup record. Obligations WS-1 to WS-10 state the checkpoint store, and WS-11 to WS-19 state the database bundle slice, and WS-20 to WS-24 state the empty directories amendment, and WS-25 states cross-platform path and case safety, sequence slot integrity, durable standard library store locking, and strict bundle verification, and WS-26 to WS-28 state round-trip resume and crash-safe overwrite, and WS-29 to WS-36 state the content-addressed store and Copy-on-Write materialization, and WS-37 to WS-44 state the dual lock, garbage collection, pruning, the sessions listing, the widened comparison, structured output, completions, and the limits of that slice, and WS-45 and WS-46 state the packaging isolation and the public coordinates of the 1.0.0 release and the limits of the packaging slice.
 
 The continuous integration workflow runs the full suite across Linux, macOS, and Windows, an msrv check at the manifest floor, and the Python binding smoke on Linux and across a Python 3.9 and 3.13 matrix on every push and pull request, and the Linux suite and Python binding checks are required on main.
 

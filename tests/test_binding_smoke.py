@@ -491,3 +491,116 @@ def test_the_v3_store_through_the_binding(tmp_path):
         / followup["files"][0]["sha256"][2:]
     )
     assert blob.is_file()
+
+
+def test_typed_shapes_and_version_parity():
+    # WS-45: the version seats stand at 1.0.0 in parity across
+    # the installed package, the root pyproject, and the root
+    # manifest, and the TypedDict shapes resolve their hints
+    # and carry the required and optional keys the manifest
+    # reader produces. The stub standing beside the installed
+    # package declares the same operations, shapes, and
+    # export list as the runtime module.
+    import ast
+    import pathlib
+    import typing
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        # Python 3.9 and 3.10 carry no stdlib tomllib, so the
+        # parse runs through tomli on those versions. Every
+        # job that runs this suite installs pytest first, and
+        # pytest carries tomli as its own dependency on
+        # Python below 3.11.
+        import tomli as tomllib
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == wayside.__version__
+    assert wayside.__version__ == "1.0.0"
+    cargo_text = (root / "Cargo.toml").read_text(encoding="utf-8")
+    package_section = cargo_text.split("[package]", 1)[1].split("[", 1)[0]
+    cargo_version = next(
+        line.split('"')[1]
+        for line in package_section.splitlines()
+        if line.strip().startswith("version = ")
+    )
+    assert cargo_version == wayside.__version__
+
+    shapes = (
+        "ManifestDict",
+        "CheckpointInfoDict",
+        "ComparisonDict",
+        "DatabaseDict",
+        "DatabaseMemberDict",
+        "FileEntryDict",
+        "MemoryDict",
+        "ForkedFromDict",
+        "DatabaseStandingDict",
+    )
+    for name in shapes:
+        shape = getattr(wayside, name)
+        hints = typing.get_type_hints(shape)
+        assert hints, name
+    manifest_required = set(wayside.ManifestDict.__required_keys__)
+    assert manifest_required == {
+        "created_at",
+        "databases",
+        "directories",
+        "env",
+        "files",
+        "forked_from",
+        "format",
+        "memory",
+        "sequence",
+        "session",
+    }
+    assert set(wayside.ManifestDict.__optional_keys__) == {"lease_epoch", "note"}
+    assert set(wayside.FileEntryDict.__required_keys__) == {"path", "sha256", "size"}
+    assert set(wayside.FileEntryDict.__optional_keys__) == {"executable"}
+    assert set(wayside.ComparisonDict.__required_keys__) == {
+        "session",
+        "first",
+        "second",
+        "databases",
+    }
+
+    package_dir = pathlib.Path(wayside.__file__).parent
+    stub_path = package_dir / "__init__.pyi"
+    assert stub_path.is_file(), "the stub stands beside the installed package"
+    assert (package_dir / "py.typed").is_file()
+    tree = ast.parse(stub_path.read_text(encoding="utf-8"))
+    functions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert functions == {
+        "checkpoint",
+        "restore",
+        "rewind",
+        "fork",
+        "list",
+        "show",
+        "verify",
+        "compare",
+    }
+    classes = {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
+    assert set(shapes) <= classes
+    assert {
+        "WaysideError",
+        "RefusalError",
+        "InvalidNameError",
+        "NotFoundError",
+        "CorruptError",
+        "TargetError",
+    } <= classes
+    stub_all = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "__all__"
+            for target in node.targets
+        ):
+            stub_all = [elt.value for elt in node.value.elts]
+    assert stub_all == list(wayside.__all__)
+
+    import typecheck_wayside
+
+    assert hasattr(typecheck_wayside, "exercise_all_signatures")
