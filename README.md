@@ -269,9 +269,23 @@ wayside --store store checkpoint --state work --v3 --note "before the upgrade" d
 wayside --store store checkpoint --state work --ignore vendor demo
 ```
 
+### Maintenance and inspection
+
+A store maintains itself through three commands and inspects itself through a widened compare. A writer that stages blobs holds a second lock file, wayside-blobs.lock, in shared mode under the standing store lock, and gc takes both locks exclusive in that order and sweeps the blobs no /3 manifest references, the staging files a killed write left behind, and the fan-out directories left empty, reporting the counts and the bytes it reclaimed and leaving every foreign shape inside blobs standing and reported as untouched. Prune deletes counted checkpoints by slot, one named sequence or all but the newest named count, and a next_sequence record in each session directory keeps a pruned number from ever being assigned again. Sessions lists each session with its checkpoint count and its newest sequence, read from the checkpoint slots alone, so a damaged manifest cannot fail the listing.
+
+Compare judges more than databases on request. With --full it adds the recorded files and env and memory and directories of the two checkpoints, env reported by key and standing and never by value, and two targets joined by a colon compare checkpoints across sessions. Every command also takes --json and prints its result as a JSON document, --version prints the program version with no store named, the store falls back to the WAYSIDE_STORE environment variable when --store is not named, and completions prints a completion script for bash or zsh.
+
+```
+wayside --store store sessions
+wayside --store store prune --keep-last 5 demo
+wayside --store store gc --dry-run
+wayside --store store compare --full demo:3 beta:1
+wayside completions bash
+```
+
 ### The Python binding
 
-The binding wraps the same library for Python callers. It exposes the same eight operations as the command line, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root.
+The binding wraps the same library for Python callers. It exposes eight operations, checkpoint, restore, rewind, fork, list, show, verify, and compare, returning plain dictionaries of the manifest, list, and comparison facts, and a refusal raises a subclass of WaysideError carrying the same message text the command line prints. The maintenance and widened inspection commands, gc and prune and sessions and the full and cross-session compare, stand on the command line and the Rust library only, so a Python caller's store maintenance stays a command line act. The binding holds no logic of its own, and every rule stays in the Rust library. Build it with maturin from a virtual environment at the repo root.
 
 ```
 python3 -m venv .venv
@@ -311,11 +325,11 @@ first plan
 
 ## Status
 
-Every operation works today from the command line and from the Python binding. A checkpoint records the files and the empty directories of a session state directory with declared env pairs and a memory document, and a checkpoint that declares database bundles inside the state directory records each bundle as opaque bytes under a two reading consistency check that refuses a bundle whose second reading differs from its first. Restore, rewind, and fork verify every recorded payload against its recorded hash before placing a byte, verify re-reads a checkpoint without writing anything, and compare reports the standing of the databases of two checkpoints from their recorded digests alone.
+Every operation works today from the command line, and the eight standing operations work from the Python binding. A checkpoint records the files and the empty directories of a session state directory with declared env pairs and a memory document, and a checkpoint that declares database bundles inside the state directory records each bundle as opaque bytes under a two reading consistency check that refuses a bundle whose second reading differs from its first. Restore, rewind, and fork verify every recorded payload against its recorded hash before placing a byte, verify re-reads a checkpoint without writing anything, and compare reports the standing of the databases of two checkpoints from their recorded digests alone, and of their files and env and memory and directories on request.
 
 The limits are stated in the contract and hold in the code. One bundle's standing members may not sum past 268435456 bytes. A bundle's -shm companion is never recorded. Wayside snapshots no database reached through a connection, no file outside the state directory, and no state that lives only inside a running process. It builds no dump or load tooling, no compression, no encryption, and no cross-machine sync, and it runs no daemon and no watcher. A reader written against the wayside-checkpoint/1 format refuses a /2 manifest as corrupt before any byte is placed.
 
-The contract lives in CONTRACT.md. Obligations S1 to S5 stand as the setup record. Obligations WS-1 to WS-10 state the checkpoint store, and WS-11 to WS-19 state the database bundle slice, and WS-20 to WS-24 state the empty directories amendment, and WS-25 states cross-platform path and case safety, sequence slot integrity, durable standard library store locking, and strict bundle verification.
+The contract lives in CONTRACT.md. Obligations S1 to S5 stand as the setup record. Obligations WS-1 to WS-10 state the checkpoint store, and WS-11 to WS-19 state the database bundle slice, and WS-20 to WS-24 state the empty directories amendment, and WS-25 states cross-platform path and case safety, sequence slot integrity, durable standard library store locking, and strict bundle verification, and WS-26 to WS-28 state round-trip resume and crash-safe overwrite, and WS-29 to WS-36 state the content-addressed store and Copy-on-Write materialization, and WS-37 to WS-44 state the dual lock, garbage collection, pruning, the sessions listing, the widened comparison, structured output, completions, and the limits of that slice.
 
 The continuous integration workflow runs the full suite across Linux, macOS, and Windows, an msrv check at the manifest floor, and the Python binding smoke on Linux and across a Python 3.9 and 3.13 matrix on every push and pull request, and the Linux suite and Python binding checks are required on main.
 
