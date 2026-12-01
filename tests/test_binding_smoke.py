@@ -503,8 +503,17 @@ def test_typed_shapes_and_version_parity():
     # export list as the runtime module.
     import ast
     import pathlib
-    import tomllib
     import typing
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        # Python 3.9 and 3.10 carry no stdlib tomllib, so the
+        # parse runs through tomli on those versions. Every
+        # job that runs this suite installs pytest first, and
+        # pytest carries tomli as its own dependency on
+        # Python below 3.11.
+        import tomli as tomllib
 
     root = pathlib.Path(__file__).resolve().parents[1]
     pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
