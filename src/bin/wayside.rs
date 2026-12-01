@@ -20,8 +20,8 @@ use std::process::ExitCode;
 
 use wayside::Error;
 
-const MAIN_USAGE: &str = "usage: wayside [-h] [--version] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...";
-const COMMANDS: [&str; 11] = [
+const MAIN_USAGE: &str = "usage: wayside [-h] [--version] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions,completions} ...";
+const COMMANDS: [&str; 12] = [
     "checkpoint",
     "restore",
     "rewind",
@@ -33,16 +33,17 @@ const COMMANDS: [&str; 11] = [
     "gc",
     "prune",
     "sessions",
+    "completions",
 ];
 
 const MAIN_HELP: &str = "usage: wayside [-h] [--version] --store STORE
-               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions} ...
+               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions,completions} ...
 
 Checkpoint the working state of an agent session so it can be resumed, forked,
 or rewound after the process is gone.
 
 positional arguments:
-  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions}
+  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc,prune,sessions,completions}
     checkpoint          record a new checkpoint of a session
     restore             materialize one checkpoint into a target directory
     rewind              restore a checkpoint earlier than the newest one
@@ -54,6 +55,7 @@ positional arguments:
     gc                  collect the store's unreferenced blobs
     prune               delete counted checkpoints of a session
     sessions            list the sessions of the store
+    completions         print a shell completion script
 
 options:
   -h, --help            show this help message and exit
@@ -61,6 +63,101 @@ options:
   --store STORE         the store root directory, created by the first
                         checkpoint, falling back to the WAYSIDE_STORE
                         environment variable when the option is not named";
+
+/// The bash completion script (WS-43), a constant beside
+/// the help texts. The completions pin asserts that every
+/// command word and every long option of the parser's tables
+/// appears in this text.
+const BASH_SCRIPT: &str = "# bash completion for wayside
+_wayside() {
+    local cur commands
+    COMPREPLY=()
+    cur=\"${COMP_WORDS[COMP_CWORD]}\"
+    commands=\"checkpoint restore rewind fork list show verify compare gc prune sessions completions\"
+    if [ \"$COMP_CWORD\" -eq 1 ]; then
+        COMPREPLY=( $(compgen -W \"--store --help --version $commands\" -- \"$cur\") )
+        return 0
+    fi
+    case \"${COMP_WORDS[1]}\" in
+        checkpoint)
+            COMPREPLY=( $(compgen -W \"--state --memory --env --database --from-env-file --ignore --note --lease-epoch --resume --v3 --json --help\" -- \"$cur\") )
+            ;;
+        restore|rewind)
+            COMPREPLY=( $(compgen -W \"--target --preserve --env-out --memory-out --overwrite --json --help\" -- \"$cur\") )
+            ;;
+        fork|list|show)
+            COMPREPLY=( $(compgen -W \"--json --help\" -- \"$cur\") )
+            ;;
+        verify)
+            COMPREPLY=( $(compgen -W \"--strict --json --help\" -- \"$cur\") )
+            ;;
+        compare)
+            COMPREPLY=( $(compgen -W \"--full --json --help\" -- \"$cur\") )
+            ;;
+        gc)
+            COMPREPLY=( $(compgen -W \"--dry-run --json --help\" -- \"$cur\") )
+            ;;
+        prune)
+            COMPREPLY=( $(compgen -W \"--sequence --keep-last --json --help\" -- \"$cur\") )
+            ;;
+        sessions)
+            COMPREPLY=( $(compgen -W \"--json --help\" -- \"$cur\") )
+            ;;
+        completions)
+            COMPREPLY=( $(compgen -W \"bash zsh --help\" -- \"$cur\") )
+            ;;
+    esac
+}
+complete -F _wayside wayside
+";
+
+/// The zsh completion script (WS-43), a constant beside the
+/// help texts, carrying the same command words and long
+/// options as the bash script.
+const ZSH_SCRIPT: &str = "#compdef wayside
+# zsh completion for wayside
+
+_wayside() {
+    local -a commands
+    commands=(checkpoint restore rewind fork list show verify compare gc prune sessions completions)
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+        compadd -- --store --help --version
+        return
+    fi
+    case \"$words[2]\" in
+        checkpoint)
+            compadd -- --state --memory --env --database --from-env-file --ignore --note --lease-epoch --resume --v3 --json --help
+            ;;
+        restore|rewind)
+            compadd -- --target --preserve --env-out --memory-out --overwrite --json --help
+            ;;
+        fork|list|show)
+            compadd -- --json --help
+            ;;
+        verify)
+            compadd -- --strict --json --help
+            ;;
+        compare)
+            compadd -- --full --json --help
+            ;;
+        gc)
+            compadd -- --dry-run --json --help
+            ;;
+        prune)
+            compadd -- --sequence --keep-last --json --help
+            ;;
+        sessions)
+            compadd -- --json --help
+            ;;
+        completions)
+            compadd -- bash zsh --help
+            ;;
+    esac
+}
+
+_wayside \"$@\"
+";
 
 fn sub_usage(command: &str) -> &'static str {
     match command {
@@ -80,6 +177,7 @@ fn sub_usage(command: &str) -> &'static str {
         "gc" => "usage: wayside gc [-h] [--dry-run] [--json]",
         "prune" => "usage: wayside prune [-h] [--sequence SEQUENCE] [--keep-last N] [--json] session",
         "sessions" => "usage: wayside sessions [-h] [--json]",
+        "completions" => "usage: wayside completions [-h] shell",
         _ => "usage: wayside show [-h] [--json] session sequence",
     }
 }
@@ -115,6 +213,9 @@ fn sub_help(command: &str) -> String {
         }
         "sessions" => {
             "options:\n  -h, --help   show this help message and exit\n  --json       print the result as a JSON document"
+        }
+        "completions" => {
+            "positional arguments:\n  shell\n\noptions:\n  -h, --help   show this help message and exit"
         }
         _ => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit\n  --json       print the result as a JSON document"
@@ -719,7 +820,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             MAIN_USAGE,
             "wayside",
             &format!(
-                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc', 'prune', 'sessions')",
+                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc', 'prune', 'sessions', 'completions')",
                 wayside::py_repr(&command)
             ),
         ));
@@ -779,6 +880,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "gc" => parse_sub(&command, &rest, &[], &["--dry-run", "--json"], 0),
         "prune" => parse_sub(&command, &rest, &["--sequence", "--keep-last"], &["--json"], 1),
         "sessions" => parse_sub(&command, &rest, &[], &["--json"], 0),
+        "completions" => parse_sub(&command, &rest, &[], &[], 1),
         _ => parse_sub(&command, &rest, &[], &["--json"], 2),
     };
     let args = match parsed {
@@ -805,6 +907,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "gc" => require(&command, &args, &[], &[]),
         "prune" => require(&command, &args, &["session"], &[]),
         "sessions" => require(&command, &args, &[], &[]),
+        "completions" => require(&command, &args, &["shell"], &[]),
         _ => require(&command, &args, &["session", "sequence"], &[]),
     };
     if let Err(failure) = required {
@@ -844,6 +947,39 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             )
             .fail());
         }
+    }
+    if command == "completions" {
+        // Completions takes no store and runs without one
+        // (WS-43), so it answers here, ahead of the store
+        // resolution, with its extras reported the way the
+        // top level reports them.
+        let mut all_extras = extras.clone();
+        all_extras.extend(args.extras.iter().cloned());
+        if !all_extras.is_empty() {
+            return Ok(parser_fail(
+                MAIN_USAGE,
+                "wayside",
+                &format!("unrecognized arguments: {}", all_extras.join(" ")),
+            ));
+        }
+        return match args.positionals[0].as_str() {
+            "bash" => {
+                print_output(BASH_SCRIPT)?;
+                Ok(ExitCode::from(0))
+            }
+            "zsh" => {
+                print_output(ZSH_SCRIPT)?;
+                Ok(ExitCode::from(0))
+            }
+            other => Ok(parser_fail(
+                sub_usage(&command),
+                "wayside completions",
+                &format!(
+                    "argument shell: invalid choice: {} (choose from 'bash', 'zsh')",
+                    wayside::py_repr(other)
+                ),
+            )),
+        };
     }
     let store = match store.or(env_store) {
         Some(store) => PathBuf::from(store),

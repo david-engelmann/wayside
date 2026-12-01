@@ -471,6 +471,85 @@ fn store_fallback_precedence() {
 }
 
 #[test]
+fn completions_scripts_carry_every_command_word_and_long_option() {
+    // The command words and long options of the parser's
+    // tables, mirrored here so the pin fails when a script
+    // and the tables drift apart in either direction of the
+    // edit that forgets the other.
+    const COMMAND_WORDS: [&str; 12] = [
+        "checkpoint",
+        "restore",
+        "rewind",
+        "fork",
+        "list",
+        "show",
+        "verify",
+        "compare",
+        "gc",
+        "prune",
+        "sessions",
+        "completions",
+    ];
+    const LONG_OPTIONS: [&str; 24] = [
+        "--store",
+        "--help",
+        "--version",
+        "--state",
+        "--memory",
+        "--env",
+        "--database",
+        "--from-env-file",
+        "--ignore",
+        "--note",
+        "--lease-epoch",
+        "--resume",
+        "--v3",
+        "--json",
+        "--target",
+        "--preserve",
+        "--env-out",
+        "--memory-out",
+        "--overwrite",
+        "--strict",
+        "--full",
+        "--dry-run",
+        "--sequence",
+        "--keep-last",
+    ];
+    for shell in ["bash", "zsh"] {
+        // No store is named and the variable is removed, so a
+        // zero exit here proves the exemption of WS-43.
+        let out = run_raw(&["completions", shell], None);
+        assert_eq!(out.status, 0, "stderr: {}", out.stderr);
+        for word in COMMAND_WORDS {
+            assert!(
+                out.stdout.contains(word),
+                "the {shell} script misses the command word {word}"
+            );
+        }
+        for option in LONG_OPTIONS {
+            assert!(
+                out.stdout.contains(option),
+                "the {shell} script misses the long option {option}"
+            );
+        }
+    }
+}
+
+#[test]
+fn completions_refuses_an_uncarried_shell() {
+    let out = run_raw(&["completions", "fish"], None);
+    assert_eq!(out.status, 2);
+    assert!(
+        out.stderr.contains("invalid choice")
+            && out.stderr.contains("'bash'")
+            && out.stderr.contains("'zsh'"),
+        "an uncarried shell refuses as an invalid choice naming the carried shells: {}",
+        out.stderr
+    );
+}
+
+#[test]
 fn compare_plain_output_and_model_stand_as_before() {
     let base = temp_dir("compare-plain");
     let store = base.join("store");
