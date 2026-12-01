@@ -1,0 +1,14 @@
+target
+.git
+.venv
+.venv-binding
+.venv*
+venv
+dist
+build
+__pycache__
+.pytest_cache
+.mypy_cache
+*.egg-info
+release-staging
+release-assets
