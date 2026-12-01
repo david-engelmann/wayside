@@ -1,8 +1,8 @@
 //! The operations, checkpoint and restore and rewind and fork and the readers.
 
 use crate::blobs::{
-    copy_file_plain, manifest_is_v3, materialize_blob, store_is_v3_initialized, BlobWriter,
-    STREAM_CHUNK,
+    blobs_dir, copy_file_plain, manifest_is_v3, materialize_blob, store_is_v3_initialized,
+    BlobWriter, STREAM_CHUNK,
 };
 use crate::capture::{
     bound_error, bundle_names, changed_during_capture, join_rel, new_manifest, new_manifest_v3,
@@ -19,12 +19,12 @@ use crate::helpers::{
 use crate::manifest::path_is_unsafe;
 use crate::model::{
     CheckpointInfo, Comparison, DatabaseComparison, DatabaseEntry, DatabaseMember,
-    DatabaseStanding, FileEntry, ForkRef, Manifest, MemoryEntry,
+    DatabaseStanding, FileEntry, ForkRef, GcReport, Manifest, MemoryEntry,
 };
 use crate::store::{
     check_session_links, create_checkpoints_dir, load_manifest, locked, locked_blobs, no_checkpoint,
     now_isoformat, published_directory_sequences, published_sequences, read_verified,
-    read_verified_paths, require_session, verify_payloads,
+    read_verified_paths, require_session, sequence_slots, sessions_census, verify_payloads,
 };
 use crate::{BUNDLE_BOUND, ENV_FILE_NAME, ENV_HEADER, FORMAT_V3, MEMORY_FILE_NAME};
 use sha2::{Digest, Sha256};
@@ -2302,6 +2302,180 @@ pub fn fork(
         publish(store, new_session, 1, &forked, &entries, &memory)?;
     }
     Ok(forked)
+}
+
+/// Whether a name is a blob fan-out directory name, exactly
+/// two lowercase hex characters (WS-29).
+fn is_fanout_name(name: &str) -> bool {
+    name.len() == 2
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Whether a name is the tail of a blob address inside its
+/// fan-out directory, exactly sixty-two lowercase hex
+/// characters (WS-29).
+fn is_blob_tail_name(name: &str) -> bool {
+    name.len() == 62
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Collect the store's unreferenced blobs (WS-38). Takes the
+/// store lock and then the blobs lock exclusive, in the order
+/// of WS-37, computes the live set from every /3 manifest in
+/// the store at its three blob seats, and deletes the finished
+/// blobs outside the live set, the staging files standing in
+/// blobs, and the fan-out directories left empty. Foreign
+/// shapes inside blobs are never deleted and are reported as
+/// standing. A store whose blobs do not stand sweeps as a
+/// clean no-op creating neither blobs nor the second lock
+/// file. A damaged manifest refuses the sweep whole before
+/// anything is deleted. A dry run computes the same report
+/// and deletes nothing.
+pub fn gc(store: &Path, dry_run: bool) -> Result<GcReport> {
+    let _lock = locked(store)?;
+    let blobs = blobs_dir(store);
+    let blobs_meta = match fs::symlink_metadata(&blobs) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return Ok(GcReport {
+                examined: 0,
+                kept: 0,
+                removed: 0,
+                staging_removed: 0,
+                bytes_reclaimed: 0,
+                foreign: Vec::new(),
+            });
+        }
+    };
+    if !blobs_meta.is_dir() || blobs_meta.file_type().is_symlink() {
+        return Err(Error::Corrupt(format!(
+            "the store is corrupt, what stands at {} is not a directory, \
+             and the blob store stands as a directory at the store root",
+            blobs.display()
+        )));
+    }
+    let _blobs_lock = locked_blobs(store, false)?;
+    // The live set, from /3 manifests alone. In a /1 and a /2
+    // manifest the hash fields name per-checkpoint copies and
+    // never blobs, so the census branches on the format of
+    // each manifest it reads (WS-38).
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    for session in sessions_census(store)? {
+        check_session_links(store, &session)?;
+        for (sequence, _) in sequence_slots(store, &session) {
+            let manifest = load_manifest(store, &session, sequence)?;
+            if manifest_is_v3(&manifest) {
+                for file in &manifest.files {
+                    live.insert(file.sha256.clone());
+                }
+                for database in &manifest.databases {
+                    for member in &database.members {
+                        live.insert(member.sha256.clone());
+                    }
+                }
+                live.insert(manifest.memory.sha256.clone());
+            }
+        }
+    }
+    let read_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be read, {exc}",
+            store.display()
+        ))
+    };
+    let write_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be written, {exc}",
+            store.display()
+        ))
+    };
+    let mut report = GcReport {
+        examined: 0,
+        kept: 0,
+        removed: 0,
+        staging_removed: 0,
+        bytes_reclaimed: 0,
+        foreign: Vec::new(),
+    };
+    let mut root_entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+    for entry in fs::read_dir(&blobs).map_err(read_err)? {
+        let entry = entry.map_err(read_err)?;
+        let file_type = entry.file_type().map_err(read_err)?;
+        root_entries.push((
+            entry.file_name().to_string_lossy().into_owned(),
+            entry.path(),
+            file_type,
+        ));
+    }
+    root_entries.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path, file_type) in root_entries {
+        if name.starts_with(".tmp-") && file_type.is_file() {
+            // A staging file standing while both locks are
+            // held is dead by construction, because a live
+            // writer stages only while it holds the blobs
+            // lock in shared mode (WS-37).
+            report.staging_removed += 1;
+            report.bytes_reclaimed += fs::symlink_metadata(&path).map_err(read_err)?.len();
+            if !dry_run {
+                fs::remove_file(&path).map_err(write_err)?;
+            }
+        } else if is_fanout_name(&name) && file_type.is_dir() {
+            let mut children: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
+            for entry in fs::read_dir(&path).map_err(read_err)? {
+                let entry = entry.map_err(read_err)?;
+                let child_type = entry.file_type().map_err(read_err)?;
+                children.push((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    entry.path(),
+                    child_type,
+                ));
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for (child_name, child_path, child_type) in children {
+                if is_blob_tail_name(&child_name) && child_type.is_file() {
+                    report.examined += 1;
+                    let address = format!("{name}{child_name}");
+                    if live.contains(&address) {
+                        report.kept += 1;
+                    } else {
+                        report.removed += 1;
+                        report.bytes_reclaimed +=
+                            fs::symlink_metadata(&child_path).map_err(read_err)?.len();
+                        if !dry_run {
+                            fs::remove_file(&child_path).map_err(write_err)?;
+                        }
+                    }
+                } else {
+                    report.foreign.push(child_path.display().to_string());
+                }
+            }
+            if !dry_run {
+                // The fan-out directory goes when the sweep
+                // emptied it or it already stood empty, and
+                // stands while anything stands inside it.
+                let stands_empty = fs::read_dir(&path)
+                    .map_err(read_err)?
+                    .next()
+                    .is_none();
+                if stands_empty {
+                    fs::remove_dir(&path).map_err(write_err)?;
+                } else {
+                    crate::store::sync_dir(&path).map_err(write_err)?;
+                }
+            }
+        } else {
+            report.foreign.push(path.display().to_string());
+        }
+    }
+    if !dry_run {
+        crate::store::sync_dir(&blobs).map_err(write_err)?;
+    }
+    report.foreign.sort();
+    Ok(report)
 }
 
 /// Return sequence and created_at for each published

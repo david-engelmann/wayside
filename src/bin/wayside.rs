@@ -20,8 +20,8 @@ use std::process::ExitCode;
 
 use wayside::Error;
 
-const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare} ...";
-const COMMANDS: [&str; 8] = [
+const MAIN_USAGE: &str = "usage: wayside [-h] --store STORE\n               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc} ...";
+const COMMANDS: [&str; 9] = [
     "checkpoint",
     "restore",
     "rewind",
@@ -30,16 +30,17 @@ const COMMANDS: [&str; 8] = [
     "show",
     "verify",
     "compare",
+    "gc",
 ];
 
 const MAIN_HELP: &str = "usage: wayside [-h] --store STORE
-               {checkpoint,restore,rewind,fork,list,show,verify,compare} ...
+               {checkpoint,restore,rewind,fork,list,show,verify,compare,gc} ...
 
 Checkpoint the working state of an agent session so it can be resumed, forked,
 or rewound after the process is gone.
 
 positional arguments:
-  {checkpoint,restore,rewind,fork,list,show,verify,compare}
+  {checkpoint,restore,rewind,fork,list,show,verify,compare,gc}
     checkpoint          record a new checkpoint of a session
     restore             materialize one checkpoint into a target directory
     rewind              restore a checkpoint earlier than the newest one
@@ -48,6 +49,7 @@ positional arguments:
     show                print the manifest of one checkpoint
     verify              verify one checkpoint against its recorded hashes
     compare             compare the recorded databases of two checkpoints
+    gc                  collect the store's unreferenced blobs
 
 options:
   -h, --help            show this help message and exit
@@ -69,6 +71,7 @@ fn sub_usage(command: &str) -> &'static str {
         "list" => "usage: wayside list [-h] session",
         "verify" => "usage: wayside verify [-h] [--strict] session sequence",
         "compare" => "usage: wayside compare [-h] session first second",
+        "gc" => "usage: wayside gc [-h] [--dry-run]",
         _ => "usage: wayside show [-h] session sequence",
     }
 }
@@ -95,6 +98,9 @@ fn sub_help(command: &str) -> String {
         }
         "list" => {
             "positional arguments:\n  session\n\noptions:\n  -h, --help   show this help message and exit"
+        }
+        "gc" => {
+            "options:\n  -h, --help   show this help message and exit\n  --dry-run    report what the sweep would collect and delete nothing"
         }
         _ => {
             "positional arguments:\n  session\n  sequence\n\noptions:\n  -h, --help   show this help message and exit"
@@ -630,7 +636,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             MAIN_USAGE,
             "wayside",
             &format!(
-                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare')",
+                "argument command: invalid choice: {} (choose from 'checkpoint', 'restore', 'rewind', 'fork', 'list', 'show', 'verify', 'compare', 'gc')",
                 wayside::py_repr(&command)
             ),
         ));
@@ -663,6 +669,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         "list" => parse_sub(&command, &rest, &[], &[], 1),
         "verify" => parse_sub(&command, &rest, &[], &["--strict"], 2),
         "compare" => parse_sub(&command, &rest, &[], &[], 3),
+        "gc" => parse_sub(&command, &rest, &[], &["--dry-run"], 0),
         _ => parse_sub(&command, &rest, &[], &[], 2),
     };
     let args = match parsed {
@@ -680,6 +687,7 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         ),
         "list" => require(&command, &args, &["session"], &[]),
         "compare" => require(&command, &args, &["session", "first", "second"], &[]),
+        "gc" => require(&command, &args, &[], &[]),
         _ => require(&command, &args, &["session", "sequence"], &[]),
     };
     if let Err(failure) = required {
@@ -701,7 +709,10 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
             &format!("unrecognized arguments: {}", extras.join(" ")),
         ));
     }
-    let session = args.positionals[0].clone();
+    // A command with no positional, gc in this slice, leaves
+    // the session empty; every command that reads it required
+    // its positionals above.
+    let session = args.positionals.first().cloned().unwrap_or_default();
     match command.as_str() {
         "checkpoint" => {
             let pairs: Vec<String> = args
@@ -821,6 +832,22 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
                     )),
                 }
             }
+            print_output(&text)?;
+        }
+        "gc" => {
+            let report = wayside::gc(&store, args.has_flag("--dry-run"))?;
+            let mut text = String::new();
+            for path in &report.foreign {
+                text.push_str(&format!("foreign {path} stands untouched\n"));
+            }
+            text.push_str(&format!(
+                "gc examined {} blobs, kept {}, removed {} blobs and {} staging files, reclaimed {} bytes\n",
+                report.examined,
+                report.kept,
+                report.removed,
+                report.staging_removed,
+                report.bytes_reclaimed
+            ));
             print_output(&text)?;
         }
         _ => {

@@ -3,7 +3,7 @@
 use crate::blobs::{blob_standing, hash_stream, manifest_is_v3};
 use crate::capture::join_rel;
 use crate::errors::{Error, Result, VerifiedBlobPaths, VerifiedPayloads};
-use crate::helpers::{hex_lowercase, path_is_link_or_reparse, sha256_hex};
+use crate::helpers::{hex_lowercase, path_is_link_or_reparse, sha256_hex, validate_session_id};
 use crate::manifest::{corrupt, validate_manifest};
 use crate::model::Manifest;
 use crate::reader::{duplicate_key_of, StrictValue};
@@ -340,7 +340,7 @@ fn is_sequence_dir_name(name: &str) -> bool {
 /// from list. Residue under a temporary name, alias spellings
 /// with extra leading zeros, and the canonical spelling of
 /// zero never count (WS-A56).
-fn sequence_slots(root: &Path, session: &str) -> Vec<(i64, bool)> {
+pub(crate) fn sequence_slots(root: &Path, session: &str) -> Vec<(i64, bool)> {
     let ck_dir = checkpoints_dir(root, session);
     let entries = match fs::read_dir(&ck_dir) {
         Ok(entries) => entries,
@@ -387,6 +387,50 @@ pub(crate) fn published_directory_sequences(root: &Path, session: &str) -> Vec<i
         .filter(|(_, stands_as_directory)| *stands_as_directory)
         .map(|(sequence, _)| sequence)
         .collect()
+}
+
+/// The sessions census of WS-40, the enumeration the
+/// sessions listing and the garbage collection of WS-38
+/// share. Returns the names of the sessions standing in the
+/// store, in name order. An entry that does not stand as a
+/// directory is ignored, because it cannot hold a checkpoint.
+/// A directory whose name fails the session id rules refuses
+/// the whole census as corrupt store state, because only a
+/// directory can hide checkpoints from the census. A sessions
+/// directory that does not stand yields no sessions.
+pub(crate) fn sessions_census(root: &Path) -> Result<Vec<String>> {
+    let dir = sessions_dir(root);
+    refuse_store_link(&dir, "the sessions directory")?;
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let read_err = |exc: io::Error| {
+        Error::wayside(format!(
+            "the store at {} cannot be read, {exc}",
+            root.display()
+        ))
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(read_err)?;
+        let file_type = entry.file_type().map_err(read_err)?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if validate_session_id(&name).is_err() {
+            return Err(Error::Corrupt(format!(
+                "the store is corrupt, a directory named {name} stands in \
+                 the sessions directory at {}, and the name of a session \
+                 directory must be a session id",
+                dir.display()
+            )));
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
 }
 
 pub(crate) fn require_session(root: &Path, session: &str) -> Result<()> {

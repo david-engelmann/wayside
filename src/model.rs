@@ -105,3 +105,19 @@ pub struct CheckpointInfo {
     pub sequence: i64,
     pub created_at: String,
 }
+
+/// The outcome of one garbage collection (WS-38): the blobs
+/// examined in the store, the blobs kept because a /3 manifest
+/// references them, the blobs removed, the staging files
+/// removed, the bytes reclaimed over the removed blobs and
+/// staging files, and the foreign paths inside blobs that
+/// stood untouched, in path order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GcReport {
+    pub examined: u64,
+    pub kept: u64,
+    pub removed: u64,
+    pub staging_removed: u64,
+    pub bytes_reclaimed: u64,
+    pub foreign: Vec<String>,
+}
