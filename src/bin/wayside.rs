@@ -1006,8 +1006,8 @@ fn dispatch(argv: &[String]) -> Result<ExitCode, Error> {
         ));
     }
     // A command with no positional, gc in this slice, leaves
-    // the session empty; every command that reads it required
-    // its positionals above.
+    // the session empty, and every command that reads it
+    // required its positionals above.
     let session = args.positionals.first().cloned().unwrap_or_default();
     match command.as_str() {
         "checkpoint" => {

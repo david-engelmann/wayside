@@ -14,7 +14,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 65532 wayside \
-    && useradd --uid 65532 --gid 65532 --no-create-home wayside \
+    && useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin wayside \
     && mkdir /work \
     && chown 65532:65532 /work
 COPY --from=builder /build/target/release/wayside /usr/local/bin/wayside

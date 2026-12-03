@@ -83,7 +83,7 @@ pub struct CheckpointOptions {
 /// store that stands initialized, or where an option
 /// requests v3, the checkpoint is written as
 /// wayside-checkpoint/3 with its payloads in the blob
-/// store; anywhere else it is written byte for byte as the
+/// store. Anywhere else it is written byte for byte as the
 /// standing checkpoint writes.
 #[allow(clippy::too_many_arguments)]
 pub fn checkpoint_with_options(
