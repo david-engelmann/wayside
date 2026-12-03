@@ -46,10 +46,10 @@ fn checkpoint_v3(store: &Path, session: &str, state: &Path, memory: &[u8]) -> wa
 
 /// The lock holder mode of the dual lock pins. Spawned by the
 /// pins below as a separate process with the WAYSIDE_LOCKHOLDER_
-/// variables set; run by the suite without them it returns at
-/// once and asserts nothing. As a holder, it takes the named
-/// lock file in the named mode through the std surface, stands
-/// a ready file, and holds until the release file stands.
+/// variables set, and when run by the suite without them it
+/// returns at once and asserts nothing. As a holder, it takes the
+/// named lock file in the named mode through the std surface,
+/// stands a ready file, and holds until the release file stands.
 #[test]
 fn lock_holder_entry() {
     let Ok(lock_path) = std::env::var("WAYSIDE_LOCKHOLDER_PATH") else {
@@ -270,8 +270,8 @@ fn gc_sweeps_a_mixed_store_by_the_format_branch() {
     checkpoint_v3(&store, "alpha", &state_v3, b"mem");
     // The /1 manifest records the hash of "only-v1" as a file
     // hash. A census that read /1 hashes as blob addresses
-    // would keep the blob planted at that address alive; the
-    // format branch of WS-38 must not.
+    // would keep the blob planted at that address alive, and
+    // the format branch of WS-38 must not.
     plant_blob(&store, b"only-v1");
     plant_blob(&store, b"orphan-content");
     let staging = store.join("blobs").join(".tmp-deadbeef");

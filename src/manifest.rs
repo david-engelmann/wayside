@@ -229,14 +229,14 @@ const MANIFEST_KEYS: [&str; 7] = [
 /// Whether a recorded created_at parses under the reader the
 /// port accepts. The parse is chrono's RFC 3339 reader, with
 /// tightenings that keep the accepted family inside the Python
-/// reader's: chrono takes a lowercase z as the zone marker
+/// reader's. Chrono takes a lowercase z as the zone marker
 /// where Python's fromisoformat refused it, so a text ending
 /// in a lowercase z is refused here (in a text the parser
 /// accepts, a trailing lowercase z can only stand as the zone
-/// marker, so the ending check refuses exactly that shape);
-/// chrono folds a leap second into a nanosecond count of one
-/// billion or more where Python refused a seconds field of
-/// 60 outright; and chrono numbers years from zero where
+/// marker, so the ending check refuses exactly that shape).
+/// Chrono also folds a leap second into a nanosecond count of
+/// one billion or more where Python refused a seconds field of
+/// 60 outright, and chrono numbers years from zero where
 /// Python's reader starts at year one.
 fn created_at_parses(text: &str) -> bool {
     use chrono::Datelike;

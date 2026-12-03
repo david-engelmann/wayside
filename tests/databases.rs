@@ -304,7 +304,7 @@ fn bundle_with_each_companion_alone() {
             ("two.db-journal", b"two journal"),
         ],
     );
-    // Declared out of order; the record stands in path order.
+    // Declared out of order, and the record stands in path order.
     let manifest = db_checkpoint(&store, "alpha", &state, &["two.db", "one.db"]).unwrap();
     assert_eq!(manifest.databases.len(), 2);
     assert_eq!(manifest.databases[0].path, "one.db");
@@ -608,7 +608,7 @@ fn main_member_probe_reporting_past_the_bound_is_refused_at_the_bound() {
     // against the bound before the read begins. The staged
     // probe reports the bound plus one for the main member at
     // the second pass while the file on disk stays small, so
-    // only the probe judgement can refuse this capture; on
+    // only the probe judgement can refuse this capture. On
     // the code this pin was written against, the main member
     // was never probed, its staged standing never fired, and
     // the capture succeeded.
@@ -641,7 +641,7 @@ fn sidecar_probe_reporting_past_the_bound_is_refused_at_the_bound() {
     // WS-A3: a sidecar's probed size is judged, not discarded.
     // The staged probe reports the bound plus one for the
     // standing wal at the second pass while the file on disk
-    // stays small; on the code this pin was written against,
+    // stays small. On the code this pin was written against,
     // the probe judged standing only and the capture
     // succeeded on the small bytes actually read.
     let base = temp_dir("bound-wal-probe");
@@ -696,7 +696,7 @@ fn main_member_vanishing_at_its_probe_is_refused_as_changed() {
 
 /// The worker mode of the parallel database writers pin.
 /// Spawned by the pin below as a separate process with the
-/// WAYSIDE_DB_WORKER_ variables set; run by the suite without
+/// WAYSIDE_DB_WORKER_ variables set, and run by the suite without
 /// them it returns at once and asserts nothing.
 #[test]
 fn database_parallel_worker_entry() {

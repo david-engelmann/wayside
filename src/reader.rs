@@ -10,9 +10,9 @@ use std::fmt;
 /// at any level, because serde_json alone keeps the last value
 /// of a repeated key and says nothing, where the Python reader's
 /// object pairs hook refused it. Numbers keep their integer
-/// value at i128 width; a number with a fraction or an exponent
-/// lands in the Float variant and fails every integer check, as
-/// it did under the Python type checks.
+/// value at i128 width, and a number with a fraction or an
+/// exponent lands in the Float variant and fails every integer
+/// check, as it did under the Python type checks.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StrictValue {
     Null,

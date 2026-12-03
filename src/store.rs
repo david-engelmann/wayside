@@ -1068,12 +1068,14 @@ pub(crate) fn read_verified(
 }
 
 /// Check every payload of a checkpoint against the manifest
-/// without holding the payloads: the recorded files, then
-/// every database member, then the memory document, each
-/// payload's bytes dropped before the next one is read. The
-/// refusals, their order, and the first payload named stand
-/// as read_verified's own; read_verified keeps its returning
-/// form for the callers that place the bytes it reads.
+/// without holding the payloads, checking the recorded files,
+/// then every database member, then the memory document, with
+/// each payload's bytes dropped before the next one is read.
+/// The non-strict refusals, their order, and the first payload
+/// named stand as read_verified's own, while strict verification
+/// additionally checks each database bundle digest, and
+/// read_verified keeps its returning form for the callers that
+/// place the bytes it reads.
 pub(crate) fn verify_payloads(
     root: &Path,
     session: &str,

@@ -645,7 +645,7 @@ fn read_state_dir(
             )));
         }
         // A v3 capture streams the file into its blob at
-        // publish time and retains no bytes (WS-30); the
+        // publish time and retains no bytes (WS-30). The
         // standing capture reads the file whole here, as it
         // always has.
         let data = if retain_bytes {

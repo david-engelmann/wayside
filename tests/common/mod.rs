@@ -1,7 +1,7 @@
 //! The shared test harness of the wayside suites (WS-A24).
 //!
 //! Every suite includes this module and calls the helpers
-//! here; no suite keeps a copy of its own. What stands here
+//! here, and no suite keeps a copy of its own. What stands here
 //! is the mechanism the pins share: the temporary directory
 //! shape, the digest rendering, the state staging, the
 //! manifest damage tools, the tree walks the comparisons
