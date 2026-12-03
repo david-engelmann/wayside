@@ -36,8 +36,11 @@ pub mod reader;
 pub mod render;
 pub mod store;
 
+/// The format name of a manifest that records files, env, and memory.
 pub const FORMAT_NAME: &str = "wayside-checkpoint/1";
+/// The format name of a manifest that may also record database bundles and empty directories.
 pub const FORMAT_V2: &str = "wayside-checkpoint/2";
+/// The format name of a manifest whose payloads stand in the content-addressed blob store.
 pub const FORMAT_V3: &str = "wayside-checkpoint/3";
 /// The largest summed size of the members of one declared
 /// database bundle, in bytes (WS-14). Capture reads its bundle

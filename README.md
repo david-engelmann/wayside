@@ -52,6 +52,59 @@ Wayside is one local binary backed by a Rust library, with a thin Python binding
 }
 ```
 
+## Run it
+
+From a fresh clone, the bundled first run builds the wayside binary, then records two checkpoints of a small synthetic state directory, verifies the second, compares the two, and rewinds to the first. It runs in a scratch directory that it removes when it ends, and it needs a Rust toolchain. The first build fetches the crate dependencies.
+
+```
+git clone https://github.com/david-engelmann/wayside.git
+cd wayside
+cargo build -q --bin wayside
+PATH="$PWD/target/debug:$PATH" bash examples/first_run.sh
+```
+
+```
+session demo checkpoint 1
+session demo checkpoint 2
+verified session demo checkpoint 2
+file plan.txt different
+env MODE different
+memory equal
+rewound session demo to checkpoint 1 at rewound
+first plan
+# Written by wayside. Env recorded by the checkpoint, restored as a file.
+MODE=one
+```
+
+The output is the same on every run, on Linux and on macOS. The script is [examples/first_run.sh](examples/first_run.sh).
+
+## Scope and boundaries
+
+| wayside does | wayside does not |
+| --- | --- |
+| Record the files, empty directories, declared env pairs, and memory document of one session state directory as a numbered checkpoint | Snapshot a database reached through a connection, a file outside the state directory, or state that lives only inside a running process |
+| Record each declared database bundle inside the state directory as opaque bytes, refusing a bundle whose second reading differs from its first | Open a database format, take a lock on the database files, or record a bundle's -shm companion |
+| Restore, fork, and rewind a checkpoint, verifying every payload against its recorded hash before placing a byte | Compress, encrypt, or sync checkpoints across machines |
+| Verify a checkpoint without writing, and compare two checkpoints from their recorded digests | Run a daemon or a watcher |
+| Keep payloads once in a content-addressed blob store, and maintain the store with gc, prune, and a sessions listing | Build dump or load tooling for any database |
+| Run from the command line and from a thin Python binding over the same library | Wire itself into the mayfly or switchyard runtimes |
+
+## Related repos
+
+Wayside depends on none of these. Mayfly makes the box, switchyard furnishes it, and wayside remembers where everything was.
+
+- [mayflybox](https://github.com/david-engelmann/mayflybox) runs one command in a disposable sandbox directory and deletes the directory when the command ends.
+- [switchyard](https://github.com/david-engelmann/switchyard) furnishes isolated worktrees for parallel agents, each with its own branch, port range, database name, and env file.
+
+## Docs
+
+- [CONTRACT.md](CONTRACT.md) states every obligation the code holds, from the setup record through WS-46.
+- [CHANGELOG.md](CHANGELOG.md) carries the 1.0.0 release notes.
+- [ROADMAP.md](ROADMAP.md) states the fleet boundary and the path to v1.0.0.
+- [examples/first_run.sh](examples/first_run.sh) is the first run above.
+- [python/wayside/__init__.pyi](python/wayside/__init__.pyi) is the typed surface of the Python binding.
+- [AGENTS.md](AGENTS.md) is the operating discipline for work on this repo.
+
 ## Install
 
 Install the `wayside` binary from crates.io.
