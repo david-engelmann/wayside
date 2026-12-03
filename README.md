@@ -98,10 +98,13 @@ Wayside depends on none of these. Mayfly makes the box, switchyard furnishes it,
 
 ## Docs
 
+- [docs/README.md](docs/README.md) indexes the documentation and maps where each topic lives.
+- [docs/GUIDE.md](docs/GUIDE.md) is the operator guide covering checkpointing, resume, overwrite, ignore filtering, maintenance, exit codes, and the Python API.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md) records the Copy-on-Write deduplication, restore, verification, and garbage collection benchmark methodology and measured results.
+- [examples/README.md](examples/README.md) indexes the runnable command line and Rust library examples, including [examples/first_run.sh](examples/first_run.sh) and [examples/benchmark_cow.rs](examples/benchmark_cow.rs).
 - [CONTRACT.md](CONTRACT.md) states every obligation the code holds, from the setup record through WS-46.
 - [CHANGELOG.md](CHANGELOG.md) carries the 1.0.0 release notes.
 - [ROADMAP.md](ROADMAP.md) states the fleet boundary and the path to v1.0.0.
-- [examples/first_run.sh](examples/first_run.sh) is the first run above.
 - [python/wayside/__init__.pyi](python/wayside/__init__.pyi) is the typed surface of the Python binding.
 - [AGENTS.md](AGENTS.md) is the operating discipline for work on this repo.
 
