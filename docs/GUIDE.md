@@ -1,6 +1,6 @@
 # Operator guide
 
-This guide covers day-to-day agent session checkpointing with wayside, from content-addressed captures and crash-safe overwrites to store maintenance, exit codes, and the Python binding. Every command takes `--store <path>` before the subcommand, or reads the store path from the `WAYSIDE_STORE` environment variable when `--store` is omitted. Every fact-bearing command also accepts `--json` for structured output.
+This guide covers day-to-day agent session checkpointing with wayside, from content-addressed captures and crash-safe overwrites to store maintenance, exit codes, and the Python binding. Every store command takes `--store <path>` before the subcommand, or reads the store path from the `WAYSIDE_STORE` environment variable when `--store` is omitted, while `completions`, `--help`, and `--version` take no store option. Every fact-bearing command also accepts `--json` for structured output.
 
 ## Recording checkpoints
 
@@ -8,7 +8,7 @@ A checkpoint snapshots one session state directory together with declared enviro
 
 ### Content-addressed v3 format and annotations
 
-Pass `--v3` on the first checkpoint to initialize a store in the `wayside-checkpoint/3` format. Once `<store>/blobs` stands in the store, every later checkpoint and fork in that store writes in `wayside-checkpoint/3` automatically. Identical file and memory payloads stand once under a two character SHA-256 fan-out, read-only at mode `0o444` on Unix, and never duplicate across checkpoints or sessions.
+Pass `--v3` on the first checkpoint to initialize a store in the `wayside-checkpoint/3` format. Once `<store>/blobs` stands in the store, every later checkpoint and fork in that store writes in `wayside-checkpoint/3` automatically. Identical file, database member, and memory payloads stand once under a two character SHA-256 fan-out, read-only at mode `0o444` on Unix, and never duplicate across checkpoints or sessions.
 
 On the `/3` format path, `--note` attaches up to 512 characters of operator context and `--lease-epoch` records an opaque integer lease epoch such as one issued by `dibs`. Both appear in `show` output and are ignored by `compare`. Naming either option also requests `/3` automatically.
 
@@ -36,7 +36,7 @@ wayside --store store checkpoint --state work --ignore .venv --v3 demo
 
 Restoring a checkpoint writes the recorded environment pairs to `wayside.env` and the memory document to `wayside.memory` inside the target directory unless `--env-out` or `--memory-out` redirects them outside the tree. To checkpoint a restored tree again without re-supplying those files by hand, pass `--resume`. Wayside ingests the standing `wayside.env` and `wayside.memory` instead of refusing them as reserved top-level names.
 
-Pass `--from-env-file <path>` to load `KEY=VALUE` pairs from an external env file, skipping blank lines and `#` comment lines. When multiple sources provide the same key, precedence runs from explicit `--env` pairs over `--from-env-file` over the standing `wayside.env` read by `--resume`.
+Pass `--from-env-file <path>` to load `KEY=VALUE` pairs from an external env file, skipping blank lines and `#` comment lines. When combined with `--resume`, `--from-env-file` replaces a standing `wayside.env` whole while `--resume` still ingests `wayside.memory` unless `--memory` is named, and explicit `--env` pairs override the chosen file source key by key.
 
 ```sh
 wayside --store store checkpoint \
@@ -68,7 +68,7 @@ wayside --store store restore \
 
 ### Forking and rewinding
 
-Use `fork` to branch a new session from any published checkpoint. Sequence 1 of the new session records `forked_from` naming the source session and sequence.
+Use `fork` to branch a new session from any published checkpoint. The forked checkpoint takes sequence 1 for a fresh session, or the `next_sequence` high-water mark if the target session was previously pruned empty, and records `forked_from` naming the source session and sequence.
 
 Use `rewind` to materialize a checkpoint strictly earlier than the session's newest checkpoint. Naming the newest sequence refuses so callers cannot mistake a no-op restore for a rollback. `rewind` accepts the same `--overwrite`, `--preserve`, `--env-out`, and `--memory-out` options as `restore`.
 
@@ -134,7 +134,7 @@ wayside --store store gc
 | `1` | A runtime refusal, such as a database changing between its two capture reads, a symlink or non-regular file in the state tree, a reserved top-level file without `--resume`, or an I/O write failure |
 | `2` | An invalid session name or sequence, a missing session or checkpoint, a corrupt manifest or payload, an invalid or populated restore target without `--overwrite`, or a command line parse error |
 
-Every failure prints one line to stderr with no traceback.
+Store and runtime failures print one error line to stderr, while command line parse errors print usage text and the error line, both with no traceback.
 
 ## Python API
 

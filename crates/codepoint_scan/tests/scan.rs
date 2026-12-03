@@ -252,7 +252,7 @@ fn codepoint_scan_passes_over_a_pipe_instead_of_reading_it() {
     assert!(status.success());
     // A scan that collected the pipe as a file would block on
     // reading it and never return, so the scan completing at
-    // all is the pin; it reports the clean file only.
+    // all is the pin, and it reports the clean file only.
     let result = scan_tree(&dir);
     assert_eq!(result.status, 0, "{}", result.stderr);
     assert!(result.stdout.contains("em dash U+2014 count 0"));
@@ -290,7 +290,7 @@ fn codepoint_scan_takes_a_root_whose_name_is_not_unicode() {
 // WS-P63: the walk's coverage of a file whose own name is
 // not valid Unicode stands pinned inside the tree. The
 // root pin above stages the non Unicode name at the scan
-// root; this pin stages it on a file entry, the seat a
+// root, and this pin stages it on a file entry, the seat a
 // walk that rendered each file's name as text and passed
 // over the names that fail to render would skip, reporting
 // zero at exit 0 where this pin requires the dash counted.
@@ -320,8 +320,8 @@ fn codepoint_scan_scans_a_file_whose_name_is_not_unicode() {
 /// was written against, the scanner took its root from
 /// the first argument and never examined the rest, so a
 /// call naming two roots scanned the first and reported
-/// its counts as if the call had named one root only;
-/// here the first root holds an em dash, so the standing
+/// its counts as if the call had named one root only.
+/// Here the first root holds an em dash, so the standing
 /// code exits 1 on the dash it finds.
 #[test]
 fn codepoint_scan_refuses_an_argument_past_the_root() {
@@ -560,7 +560,7 @@ fn codepoint_scan_refuses_an_unlistable_directory_below_the_root() {
 
 /// WS-A73: a symlink to a directory below the scan root is
 /// passed over, never followed. The link names a directory
-/// outside the root holding a dash file; a walk that
+/// outside the root holding a dash file. A walk that
 /// classified by followed metadata would descend through
 /// the link and count that dash, and on a cyclic link would
 /// recurse without bound. The standing collect rule takes
@@ -585,7 +585,7 @@ fn codepoint_scan_does_not_follow_a_symlink_to_a_directory() {
 
 /// WS-A73: a symlink to a regular file is scanned through,
 /// the module doc's link clause standing on this pin alone.
-/// The link inside the root names a dash file outside it; a
+/// The link inside the root names a dash file outside it. A
 /// collect rule that dropped the symlink arm would skip the
 /// link silently and report zero counts at exit 0, so a
 /// dash standing behind a link would pass the gate unseen.

@@ -606,7 +606,7 @@ fn contract_obligations_carry_their_substance() {
 
 // WS-S1: the release workflow's load-bearing seats stand
 // pinned. release.yml carried no pins at all before this
-// slice; the validator below names the seats a release
+// slice. The validator below names the seats a release
 // depends on, and the test after it proves the validator
 // discriminates by mutating each seat in turn. The seats
 // are wayside's own, read from the workflow as it stands:
@@ -1209,7 +1209,6 @@ fn dockerfile_and_changelog_carry_their_seats() {
         "FROM debian:bookworm-slim",
         "cargo build --release --locked --bin wayside",
         "strip target/release/wayside",
-        "--shell /usr/sbin/nologin",
         "COPY --from=builder /build/target/release/wayside /usr/local/bin/wayside",
         "USER 65532:65532",
         "WORKDIR /work",
@@ -1217,6 +1216,14 @@ fn dockerfile_and_changelog_carry_their_seats() {
     ] {
         assert!(dockerfile.contains(seat), "Dockerfile missing seat: {seat}");
     }
+    let useradd_line = dockerfile
+        .lines()
+        .find(|line| line.contains("useradd "))
+        .expect("Dockerfile carries a useradd instruction");
+    assert!(
+        useradd_line.contains("--shell /usr/sbin/nologin"),
+        "Dockerfile useradd instruction missing --shell /usr/sbin/nologin, {useradd_line}"
+    );
     let dockerignore = read(".dockerignore");
     for entry in [
         "target",
@@ -1253,24 +1260,56 @@ fn install_section(text: &str) -> Option<&str> {
     }
 }
 
+fn fenced_command_lines(section: &str) -> Vec<&str> {
+    let mut in_fence = false;
+    let mut lines = Vec::new();
+    for line in section.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence && !trimmed.is_empty() {
+            lines.push(trimmed);
+        }
+    }
+    lines
+}
+
 fn readme_install_routes_hold(text: &str) -> Result<(), String> {
     let section = install_section(text).ok_or_else(|| "missing ## Install section".to_string())?;
-    for route in [
+    let commands = fenced_command_lines(section);
+    for exact_command in [
         "cargo install wayside",
         "cargo binstall wayside",
         "pip install wayside",
-        "ghcr.io/david-engelmann/wayside",
     ] {
-        if !section.contains(route) {
-            return Err(format!("README Install section missing route {route}"));
+        if !commands.contains(&exact_command) {
+            return Err(format!(
+                "README Install section missing fenced command {exact_command}"
+            ));
         }
+    }
+    let has_docker_route = commands.iter().any(|line| {
+        line.starts_with("docker run ")
+            && line
+                .split_whitespace()
+                .any(|token| token == "ghcr.io/david-engelmann/wayside")
+    });
+    if !has_docker_route {
+        return Err(
+            "README Install section missing fenced docker run ghcr.io/david-engelmann/wayside command"
+                .to_string(),
+        );
     }
     Ok(())
 }
 
 // WS-P117 pins that the README Install section documents all
-// four v1.0.0 install routes, and proves the validator fails
-// when the section or any single route is removed.
+// four v1.0.0 install routes as complete fenced commands, and
+// proves the validator fails when the section is absent, a
+// route is suffixed or altered, a route is unfenced into
+// prose, or a route is moved outside the Install section.
 #[test]
 fn readme_install_documents_all_four_release_routes() {
     let text = read("README.md");
@@ -1279,16 +1318,35 @@ fn readme_install_documents_all_four_release_routes() {
     }
     let no_section = text.replacen("\n## Install\n", "\n## Setup\n", 1);
     assert!(readme_install_routes_hold(&no_section).is_err());
-    for route in [
-        "cargo install wayside",
-        "cargo binstall wayside",
-        "pip install wayside",
-        "ghcr.io/david-engelmann/wayside",
+    for (route, suffixed) in [
+        ("cargo install wayside", "cargo install wayside-other"),
+        ("cargo binstall wayside", "cargo binstall wayside-other"),
+        ("pip install wayside", "pip install wayside-other"),
+        (
+            "ghcr.io/david-engelmann/wayside",
+            "ghcr.io/david-engelmann/wayside-other",
+        ),
     ] {
-        let mutated = text.replace(route, "removed-install-route");
+        let mutated = text.replace(route, suffixed);
         assert!(
             readme_install_routes_hold(&mutated).is_err(),
-            "mutating {route} must fail the install route pin"
+            "suffixed {route} must fail the install route pin"
         );
     }
+    let unfenced = text.replacen(
+        "```\ncargo install wayside\n```",
+        "cargo install wayside",
+        1,
+    );
+    assert!(
+        readme_install_routes_hold(&unfenced).is_err(),
+        "unfenced prose command must fail the install route pin"
+    );
+    let pip_block = "```\npip install wayside\n```";
+    assert!(text.contains(pip_block));
+    let moved_outside = format!("{}\n\n{pip_block}\n", text.replacen(pip_block, "", 1));
+    assert!(
+        readme_install_routes_hold(&moved_outside).is_err(),
+        "moving a route outside ## Install must fail the install route pin"
+    );
 }

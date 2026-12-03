@@ -45,12 +45,12 @@ The blob count matches the deterministic workload exactly, with 50 initial file 
 
 | Operation | Median | Mean | Min | Throughput |
 | --- | --- | --- | --- | --- |
-| Checkpoint 1 (cold, 50 new blobs) | 793.77 ms | 793.77 ms | 793.77 ms | 6.30 MiB/s |
+| Checkpoint 1 (cold, 51 new blobs) | 793.77 ms | 793.77 ms | 793.77 ms | 6.30 MiB/s |
 | Checkpoints 2..=50 (incremental, 2 modified files) | 354.58 ms | 394.74 ms | n/a | n/a |
 | `verify --strict` on checkpoint 50 (n=5) | 18.30 ms | 20.08 ms | 17.61 ms | 273.2 MiB/s |
 | `restore` CoW on checkpoint 50 (n=5) | 33.80 ms | 34.13 ms | 31.42 ms | 147.9 MiB/s |
 
-Each incremental checkpoint hashes the full 5.00 MiB state tree to verify content digests, skips rewriting the 48 unchanged blobs already standing in the store, streams and syncs only the 2 changed file blobs and 1 memory blob, and publishes the manifest atomically. Each `restore` verifies every recorded SHA-256 digest before cloning extents into the target directory.
+Each incremental checkpoint streams and hashes the full 5.00 MiB state tree into temporary staging files to compute SHA-256 addresses, discards the 48 staging files whose blobs already stand at their address without overwriting or verifying standing blobs, commits only the 2 new file blobs and 1 memory blob, and publishes the manifest atomically. Each `restore` verifies every recorded SHA-256 digest before cloning extents into the target directory.
 
 ### Prune and garbage collection
 

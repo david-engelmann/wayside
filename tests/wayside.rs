@@ -1219,7 +1219,7 @@ fn planted_zero_sequence_directory_is_ignored() {
 
 /// The worker mode of the parallel writers pin. Spawned by
 /// the pin below as a separate process with the
-/// WAYSIDE_WORKER_ variables set; run by the suite without
+/// WAYSIDE_WORKER_ variables set, and run by the suite without
 /// them it returns at once and asserts nothing. As a worker,
 /// a failed checkpoint fails the test and the worker process
 /// exits nonzero, which the pin asserts against.
@@ -2794,7 +2794,7 @@ fn cli_reports_the_arguments_a_command_requires() {
 }
 
 // WS-A45: an option left without a value is refused where it
-// stands. The end of the command line is one shape; an option
+// stands. The end of the command line is one shape, and an option
 // like token in the value's place is the same shape, because a
 // value that looks like an option is never taken as the value.
 #[test]
@@ -2822,10 +2822,10 @@ fn cli_refuses_an_option_left_without_a_value() {
 }
 
 // WS-A45: help prints and exits 0. The top level help carries
-// the main usage and the command list; a subcommand's help
+// the main usage and the command list, and a subcommand's help
 // carries that command's usage and options. Help is a parser
 // success, not an error, and it runs before the store option
-// is required; both calls below supply no store option, so
+// is required. Both calls below supply no store option, so
 // that claim is exercised rather than assumed.
 #[test]
 fn cli_help_prints_the_usage_and_exits_zero() {
@@ -3068,7 +3068,7 @@ fn cli_short_help_prints_the_usage_and_exits_zero_in_a_subcommand() {
 
 // WS-A54: the fork and rewind arms of the command line, driven
 // end to end. The library's fork and rewind stand pinned at the
-// library surface; these pins hold the arms' own work, the
+// library surface, and these pins hold the arms' own work, the
 // positionals in their slots, the sequence read from the second
 // of them, and the lines the arms print. The fork pin forks
 // checkpoint 2 of two and the rewind pin rewinds to checkpoint
@@ -3979,7 +3979,7 @@ fn a_forked_manifest_naming_a_non_text_fork_session_is_refused() {
 }
 
 // WS-A70: the forked_from entry's sequence and field set
-// judgements. WS-A66 pinned the entry's session judgement;
+// judgements. WS-A66 pinned the entry's session judgement, and
 // the pins below stage the entry's other two judgements by
 // editing a forked checkpoint's manifest in place, the
 // sequence set to 0, the sequence set to a string, and an

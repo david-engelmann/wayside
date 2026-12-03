@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -122,27 +123,24 @@ fn write_workspace_file(state_dir: &Path, file_index: usize, revision: usize) {
     fs::write(&full, payload).expect("write synthetic workspace file");
 }
 
-fn dir_file_stats(root: &Path) -> (u64, u64) {
-    let mut count = 0u64;
+fn dir_file_stats(root: &Path) -> io::Result<(u64, usize)> {
     let mut bytes = 0u64;
+    let mut count = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries {
-            let entry = entry.expect("read directory entry");
-            let file_type = entry.file_type().expect("read entry type");
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
             let path = entry.path();
             if file_type.is_dir() {
                 stack.push(path);
             } else if file_type.is_file() {
+                bytes += entry.metadata()?.len();
                 count += 1;
-                bytes += entry.metadata().expect("read file metadata").len();
             }
         }
     }
-    (count, bytes)
+    Ok((bytes, count))
 }
 
 fn median_ms(samples: &[Duration]) -> f64 {
@@ -212,14 +210,20 @@ fn main() {
         )
         .expect("record v3 checkpoint");
         checkpoint_durations.push(started.elapsed());
+        assert_eq!(manifest.format, "wayside-checkpoint/3");
+        assert_eq!(manifest.sequence, step as i64);
 
         let step_files_bytes: u64 = manifest.files.iter().map(|f| f.size as u64).sum();
         logical_payload_bytes += step_files_bytes + manifest.memory.size as u64;
     }
 
     let workspace_bytes = (FILE_COUNT * FILE_SIZE) as u64;
-    let (blob_count, physical_blob_bytes) = dir_file_stats(&store.join("blobs"));
-    let (_, total_store_bytes) = dir_file_stats(&store);
+    let (physical_blob_bytes, blob_count) =
+        dir_file_stats(&store.join("blobs")).expect("measure blobs directory");
+    let (total_store_bytes, _) = dir_file_stats(&store).expect("measure store directory");
+    assert_eq!(blob_count, 198);
+    assert!(physical_blob_bytes > 0 && physical_blob_bytes < logical_payload_bytes);
+    assert_eq!(physical_blob_bytes, 15_520_634);
     let dedup_ratio = logical_payload_bytes as f64 / physical_blob_bytes as f64;
     let space_saved_pct =
         (1.0 - (physical_blob_bytes as f64 / logical_payload_bytes as f64)) * 100.0;
@@ -246,21 +250,35 @@ fn main() {
             restore(&store, SESSION, CHECKPOINT_COUNT as i64, &target).expect("restore latest");
         restore_durations.push(started.elapsed());
         assert_eq!(restored.files.len(), FILE_COUNT);
-        let (restored_files, _) = dir_file_stats(&target);
+        let (_, restored_files) = dir_file_stats(&target).expect("measure restored directory");
         // 50 state files plus wayside.env and wayside.memory.
-        assert_eq!(restored_files, (FILE_COUNT + 2) as u64);
+        assert_eq!(restored_files, FILE_COUNT + 2);
     }
 
     let prune_started = Instant::now();
     let prune_report =
         prune(&store, SESSION, PruneSelection::KeepLast(KEEP_LAST)).expect("prune checkpoints");
     let prune_ms = prune_started.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(
+        prune_report.removed.len(),
+        CHECKPOINT_COUNT - KEEP_LAST as usize
+    );
 
     let gc_started = Instant::now();
     let gc_report = gc(&store, false).expect("gc store");
     let gc_ms = gc_started.elapsed().as_secs_f64() * 1000.0;
 
-    let (post_gc_blob_count, post_gc_blob_bytes) = dir_file_stats(&store.join("blobs"));
+    let (post_gc_blob_bytes, post_gc_blob_count) =
+        dir_file_stats(&store.join("blobs")).expect("measure post-gc blobs directory");
+    assert_eq!(gc_report.examined, blob_count as u64);
+    assert_eq!(gc_report.kept, 63);
+    assert_eq!(gc_report.removed, 135);
+    assert_eq!(gc_report.staging_removed, 0);
+    assert_eq!(post_gc_blob_count, 63);
+    assert_eq!(
+        gc_report.bytes_reclaimed,
+        physical_blob_bytes - post_gc_blob_bytes
+    );
 
     let verify_median_ms = median_ms(&verify_durations);
     let verify_throughput_mib_s = (workspace_bytes as f64 / MIB) / (verify_median_ms / 1000.0);
