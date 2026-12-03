@@ -1209,6 +1209,7 @@ fn dockerfile_and_changelog_carry_their_seats() {
         "FROM debian:bookworm-slim",
         "cargo build --release --locked --bin wayside",
         "strip target/release/wayside",
+        "--shell /usr/sbin/nologin",
         "COPY --from=builder /build/target/release/wayside /usr/local/bin/wayside",
         "USER 65532:65532",
         "WORKDIR /work",
@@ -1241,4 +1242,53 @@ fn dockerfile_and_changelog_carry_their_seats() {
     assert!(changelog.contains("crates.io"));
     assert!(changelog.contains("PyPI"));
     assert!(changelog.contains("ghcr.io/david-engelmann/wayside"));
+}
+
+fn install_section(text: &str) -> Option<&str> {
+    let start = text.find("\n## Install\n")? + "\n## Install\n".len();
+    let rest = &text[start..];
+    match rest.find("\n## ") {
+        Some(end) => Some(&rest[..end]),
+        None => Some(rest),
+    }
+}
+
+fn readme_install_routes_hold(text: &str) -> Result<(), String> {
+    let section = install_section(text).ok_or_else(|| "missing ## Install section".to_string())?;
+    for route in [
+        "cargo install wayside",
+        "cargo binstall wayside",
+        "pip install wayside",
+        "ghcr.io/david-engelmann/wayside",
+    ] {
+        if !section.contains(route) {
+            return Err(format!("README Install section missing route {route}"));
+        }
+    }
+    Ok(())
+}
+
+// WS-P117 pins that the README Install section documents all
+// four v1.0.0 install routes, and proves the validator fails
+// when the section or any single route is removed.
+#[test]
+fn readme_install_documents_all_four_release_routes() {
+    let text = read("README.md");
+    if let Err(reason) = readme_install_routes_hold(&text) {
+        panic!("README.md failed the WS-P117 install route check, {reason}");
+    }
+    let no_section = text.replacen("\n## Install\n", "\n## Setup\n", 1);
+    assert!(readme_install_routes_hold(&no_section).is_err());
+    for route in [
+        "cargo install wayside",
+        "cargo binstall wayside",
+        "pip install wayside",
+        "ghcr.io/david-engelmann/wayside",
+    ] {
+        let mutated = text.replace(route, "removed-install-route");
+        assert!(
+            readme_install_routes_hold(&mutated).is_err(),
+            "mutating {route} must fail the install route pin"
+        );
+    }
 }
