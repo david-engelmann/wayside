@@ -42,6 +42,7 @@ Pass `--from-env-file <path>` to load `KEY=VALUE` pairs from an external env fil
 wayside --store store checkpoint \
   --state work \
   --from-env-file work/.env.switchyard \
+  --ignore .env.switchyard \
   --env STEP=2 \
   --resume \
   demo

@@ -229,6 +229,7 @@ fn main() {
         (1.0 - (physical_blob_bytes as f64 / logical_payload_bytes as f64)) * 100.0;
 
     let total_checkpoint_time: Duration = checkpoint_durations.iter().copied().sum();
+    let incremental_total_time: Duration = checkpoint_durations[1..].iter().copied().sum();
     let first_checkpoint_ms = checkpoint_durations[0].as_secs_f64() * 1000.0;
     let incremental_mean_ms = mean_ms(&checkpoint_durations[1..]);
     let incremental_median_ms = median_ms(&checkpoint_durations[1..]);
@@ -326,10 +327,12 @@ fn main() {
     println!("--- Latency ---");
     println!("checkpoint 1 (cold)      {:.2} ms", first_checkpoint_ms);
     println!(
-        "checkpoints 2..={}       median {:.2} ms, mean {:.2} ms (total {:.2} ms)",
+        "checkpoints 2..={}       median {:.2} ms, mean {:.2} ms (incremental total {:.2} ms, all {} total {:.2} ms)",
         CHECKPOINT_COUNT,
         incremental_median_ms,
         incremental_mean_ms,
+        incremental_total_time.as_secs_f64() * 1000.0,
+        CHECKPOINT_COUNT,
         total_checkpoint_time.as_secs_f64() * 1000.0
     );
     println!(
